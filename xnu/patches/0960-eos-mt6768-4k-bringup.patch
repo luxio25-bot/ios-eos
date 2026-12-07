@@ -1,0 +1,496 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 143db60..5a74c93 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -821,6 +821,7 @@ sweet_ufs_init(void)
+ 	 */
+ 	int hw = 0;
+ 	(void)PE_parse_boot_argn("sweethw", &hw, sizeof(hw));
++#if !defined(EOS)
+ 	sweet_touch_init();
+ 	sweet_keys_init();
+ 	if (hw == 1) {
+@@ -828,6 +829,15 @@ sweet_ufs_init(void)
+ 	} else {
+ 		printf("SWEET UFS: USB skipped (topaz, sweethw=0)\n");
+ 	}
++#else
++	if (hw == 1) {
++		sweet_touch_init();
++		sweet_keys_init();
++		sweet_usb_probe();
++	} else {
++		printf("SWEET UFS: Qualcomm input/USB skipped on EOS (sweethw=0)\n");
++	}
++#endif
+ 	return 0;
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index ed9a0c7..c018cf3 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -435,10 +435,16 @@ SweetBattery::start(IOService *provider)
+ 	if (!IOPMPowerSource::start(provider)) {
+ 		return false;
+ 	}
++#if defined(EOS)
++	int real = 0;   /* eos (MT6768): static 100% power source until MT6358 PWRAP gauge is ported */
++	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
++	fReal = false;
++#else
+ 	(void)sweet_cpufreq_max();
+ 	int real = 1;   /* topaz: real gauge by default; sweetbattery=0 for the static fallback */
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = real == 1 && sweet_i2c1_init() == 0;
++#endif
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal) {
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 96c557b..fe3e088 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -73,16 +73,33 @@ SweetCPU::start(IOService *provider)
+ 	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
+ 		return false;
+ 	}
++#if defined(EOS)
++	/*
++	 * eos (MediaTek MT6768 / Helio G88): MPIDR Aff1 = core:
++	 *   0x000..0x500 Cortex-A55, 0x600..0x700 Cortex-A75 (QEMU virt: 0x0..0x7).
++	 */
++	bool valid_mpidr = ((cpu->phys_id <= 0x700 && (cpu->phys_id & 0xff) == 0) ||
++	    cpu->phys_id < 8);
++	if (!valid_mpidr || topology->num_cpus > SWEET_SMP_MAX_CPUS) {
++		panic("SWEET CPU (eos): invalid topology cpu=%u mpidr=0x%x count=%u",
++		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
++	}
++#else
+ 	/* topaz (SM6225): MPIDR Aff1 = cluster, Aff0 = core: 0x0-0x3 A53, 0x100-0x103 A73 */
+ 	if ((cpu->phys_id >> 8) > 1 || (cpu->phys_id & 0xff) > 3 ||
+ 	    topology->num_cpus > SWEET_SMP_MAX_CPUS) {
+ 		panic("SWEET CPU: invalid topology cpu=%u mpidr=0x%x count=%u",
+ 		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
+ 	}
++#endif
+ 	if (!IOCPU::start(provider)) {
+ 		return false;
+ 	}
++#if defined(EOS)
++	cpuName = OSSymbol::withCStringNoCopy("MT6768 ARMv8.2");
++#else
+ 	cpuName = OSSymbol::withCStringNoCopy("Kryo 260");
++#endif
+ 	if (cpuName == NULL) {
+ 		return false;
+ 	}
+@@ -144,6 +161,17 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 		}
+ 		IOSleep(1);
+ 	}
++#if defined(EOS)
++	/*
++	 * eos (MT6768) and QEMU virt: boot on MPIDR 0x0 (or 0x600 if handed off to
++	 * Cortex-A75 cluster1 as P-cluster boot CPU). Require logical cpu_id == 0.
++	 */
++	if (topology->boot_cpu->cpu_id != 0 ||
++	    (topology->boot_cpu->phys_id != 0 && topology->boot_cpu->phys_id != 0x600)) {
++		panic("SWEET CPU (eos): expected boot MPIDR 0x0/0x600 and logical CPU 0, got 0x%x/%u",
++		    topology->boot_cpu->phys_id, topology->boot_cpu->cpu_id);
++	}
++#else
+ 	/*
+ 	 * topaz: the ADT lists only the A73 (gold) cores and the shim boots xnu
+ 	 * on gold CPU 0x100 (the silver cluster has no 16K granule).
+@@ -152,6 +180,7 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 		panic("SWEET CPU: expected boot MPIDR 0x100 and logical CPU 0, got 0x%x/%u",
+ 		    topology->boot_cpu->phys_id, topology->boot_cpu->cpu_id);
+ 	}
++#endif
+ 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
+ 		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
+ 		kern_return_t kr = processor_start(cpu->machProcessor);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 1d3ee17..827ec30 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -352,6 +352,7 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
++#if !defined(EOS)
+ 	fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
+ 	fCtl0 = (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
+ 	topaz_adreno_init();
+@@ -360,6 +361,13 @@ AppleCLCD::start(IOService *provider)
+ 	fDsiBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
+ 	fDsiBufPhys = fDsiBuf ? fDsiBuf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
++#else
++	fVig0 = NULL;
++	fCtl0 = NULL;
++	fDsi = NULL;
++	fDsiBuf = NULL;
++	fDsiBufPhys = 0;
++#endif
+ 	fBlLock = IOLockAlloc();
+ 	fBlLevel = 0x133;                       /* panel init level (stock DT) */
+ 	fBlSent = ~0u;
+@@ -398,8 +406,12 @@ AppleCLCD::start(IOService *provider)
+ 		}
+ 	}
+ 	OSSafeReleaseNULL(accel);
++#if !defined(EOS)
+ 	/* dpu sm6115 catalog: intf_1 at mdp+0x6a800, mdp at 0x5e01000 */
+ 	fIntf1 = (volatile uint32_t *)ml_io_map(0x05e6b000, 0x1000);
++#else
++	fIntf1 = NULL;
++#endif
+ 	if (fIntf1 != NULL) {
+ 		volatile uint32_t *r = fIntf1 + 0x800 / 4;
+ 		r[0x0a8 / 4] = 0x3;     /* FRAME_LINE_COUNT_EN */
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 798f146..c59ed85 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -62,8 +62,13 @@ MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000 		-mcpu=apple-a14
+ MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=armv8.5a
+ MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837
+ # topaz: Cortex-A53/A73 are ARMv8.0 (no LSE atomics, RCpc, PAN or FP16). An explicit
+-# -mcpu: -arch arm64 otherwise keeps clang's apple-m1 default and its LSE/RCpc features
++# -mcpu: -arch arm64 otherwise keeps clang's apple-m1 default and its LSE/RCpc features.
++# eos (MT6768 / Helio G88): Cortex-A55 + Cortex-A75 are ARMv8.2-A with native LSE, RCpc and PAN.
++ifeq ($(EOS),1)
++MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET -march=armv8.2-a+crypto -DEOS=1 $(if $(filter 1,$(TOPAZ_4K)),-DTOPAZ_4K=1)
++else
+ MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET                -mcpu=cortex-a53 $(if $(filter 1,$(TOPAZ_4K)),-DTOPAZ_4K=1)
++endif
+ 
+ 
+ #
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 42362c5..7278c9c 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -347,6 +347,9 @@ arm_init(
+ 	DTEntry chosen = NULL;
+ 	unsigned int dt_entry_size = 0;
+ 
++#if defined(SWEET)
++	sweet_early_init(args->Video.v_baseAddr);
++#endif
+ 	sweet_early_mark(1, "arm_init entered (MMU on)");
+ 
+ 	arm_setup_pre_sign();
+diff --git a/osfmk/arm/commpage/commpage_asm.s b/osfmk/arm/commpage/commpage_asm.s
+index 32582c0..5ee9b78 100644
+--- a/osfmk/arm/commpage/commpage_asm.s
++++ b/osfmk/arm/commpage/commpage_asm.s
+@@ -273,6 +273,9 @@ _pfz_trylock_and_enqueue:
+ 	mov		w11, #1			 // locked value = w11 = 1
+ 
+ 	// Try to grab the lock
++#if defined(EOS)
++	casa	w10, w11, [x3]	 // ARMv8.2 native LSE atomic CAS with acquire barrier
++#else
+ 	// topaz (ARMv8.0, no LSE): CASA as an LDAXR/STXR loop, w10 = old value
+ 1:	ldaxr	w10, [x3]
+ 	cbnz	w10, 2f
+@@ -281,6 +284,7 @@ _pfz_trylock_and_enqueue:
+ 	b	3f
+ 2:	clrex
+ 3:
++#endif
+ 	cbz		w10, Ltrylock_enqueue_success
+ 
+ 	mov		x0, #-1			// Failed
+@@ -330,6 +334,9 @@ _pfz_trylock_and_dequeue:
+ 	mov		w10, wzr		 // unlock value = w10 = 0
+ 	mov		w11, #1			 // locked value = w11 = 1
+ 
++#if defined(EOS)
++	casa	w10, w11, [x2]	 // ARMv8.2 native LSE atomic CAS with acquire barrier
++#else
+ 	// topaz (ARMv8.0, no LSE): CASA as an LDAXR/STXR loop, w10 = old value
+ 1:	ldaxr	w10, [x2]
+ 	cbnz	w10, 2f
+@@ -338,6 +345,7 @@ _pfz_trylock_and_dequeue:
+ 	b	3f
+ 2:	clrex
+ 3:
++#endif
+ 	cbz		w10, Ltrylock_dequeue_success
+ 
+ 	mov		x0, #-1			// Failed
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index a2cd571..20631b4 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -113,10 +113,10 @@
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #elif defined(TOPAZ_4K)
+ /*
+- * topaz, 4 KiB pages: one L2 table maps 1 GB, so 4 GB of DRAM needs up to
+- * 5 L2 tables for V=P and 5 for the KVA (unaligned start), plus 2 L1.
++ * topaz/eos, 4 KiB pages: one L2 table maps 1 GB, so 4 GB of DRAM needs up to
++ * 5 L2 tables for V=P and 5 for the KVA (unaligned start), plus 2 L1 + 1 FB L2.
+  */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 20)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index b926886..228f270 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1827,16 +1827,24 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ 
+ #if defined(SWEET) && defined(TOPAZ_4K)
+ /*
+- * 4 KiB pages: alias the topaz splash framebuffer (six 2 MB blocks) right
+- * above low globals, where the KVA has nothing, so the early console
++ * 4 KiB pages: alias the dynamic splash framebuffer (seven 2 MB blocks so non-
++ * 2MB-aligned bases like MT6768 LK's 0x7e605000 fit with their intra-block offset)
++ * right above low globals, where the KVA has nothing, so the early console
+  * survives the TTBR0 teardown. Slots in use or no L2 table: no alias.
+  */
+ #define SWEET_EARLY_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
+ static bool sweet_early_fb_mapped;
++static vm_map_address_t sweet_early_fb_kva;
+ 
+ static void
+-sweet_early_map_final(void)
++sweet_early_map_final(boot_args *args)
+ {
++	uint64_t fb_pa = args->Video.v_baseAddr;
++	if (fb_pa == 0) {
++		return;
++	}
++	uint64_t fb_blk = fb_pa & ~(uint64_t)(ARM_TT_L2_SIZE - 1);
++	uint64_t fb_off = fb_pa - fb_blk;
+ 	const vm_map_address_t va = SWEET_EARLY_FB_VA;
+ 	tt_entry_t l1 = cpu_tte[(va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
+ 	if ((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) != (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE)) {
+@@ -1844,21 +1852,22 @@ sweet_early_map_final(void)
+ 	}
+ 	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+ 	unsigned int first = (unsigned int)((va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+-	if (first + 6 > TTE_PGENTRIES) {
++	if (first + 7 > TTE_PGENTRIES) {
+ 		return;
+ 	}
+-	for (unsigned int i = 0; i < 6; i++) {
++	for (unsigned int i = 0; i < 7; i++) {
+ 		if (l2[first + i] != ARM_TTE_EMPTY) {
+ 			return;
+ 		}
+ 	}
+-	for (unsigned int i = 0; i < 6; i++) {
+-		l2[first + i] = (0x5c000000ULL + i * ARM_TT_L2_SIZE) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++	for (unsigned int i = 0; i < 7; i++) {
++		l2[first + i] = (fb_blk + i * ARM_TT_L2_SIZE) | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+ 		    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+ 		    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
+ 		    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
+ 	}
+ 	__asm__ volatile("dsb ishst" ::: "memory");
++	sweet_early_fb_kva = va + (vm_map_address_t)fb_off;
+ 	sweet_early_fb_mapped = true;
+ }
+ #endif
+@@ -2217,7 +2226,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	arm_set_user_tbi();
+ 
+-#if defined(SWEET)
++#if defined(SWEET) && defined(TOPAZ_4K)
++	/* phystokv() must still refer to the bootstrap aperture here. */
++	sweet_early_map_final(args);
++#elif defined(SWEET)
+ 	/* phystokv() must still refer to the bootstrap aperture here. */
+ 	sweet_early_map_final();
+ #endif
+@@ -2229,7 +2241,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #if defined(SWEET) && defined(TOPAZ_4K)
+ 	/* The final TTBR1 is live; leave the outgoing VA=PA framebuffer alias. */
+ 	if (sweet_early_fb_mapped) {
+-		sweet_early_relocate(SWEET_EARLY_FB_VA);
++		sweet_early_relocate(sweet_early_fb_kva);
+ 	} else {
+ 		sweet_early_disable();
+ 	}
+diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
+index 19eb823..88f5031 100644
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -298,6 +298,7 @@ main(int     argc,
+ 	DECLARE("BA_PHYS_BASE", offsetof(struct boot_args, physBase));
+ 	DECLARE("BA_MEM_SIZE", offsetof(struct boot_args, memSize));
+ 	DECLARE("BA_TOP_OF_KERNEL_DATA", offsetof(struct boot_args, topOfKernelData));
++	DECLARE("BA_VIDEO_BASE", offsetof(struct boot_args, Video.v_baseAddr));
+ 	DECLARE("BA_BOOT_FLAGS", offsetof(struct boot_args, bootFlags));
+ 
+ 	DECLARE("SR_RESTORE_TCR_EL1", offsetof(struct sysreg_restore, tcr_el1));
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 9fd1cb9..77850db 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -516,7 +516,10 @@ LEXT(start_first_cpu)
+ #if defined(SWEET)
+ 	/* Stage 0: white 64x32 band, no stack or page tables needed. */
+ #if defined(TOPAZ_4K)
+-	MOV64	x0, (0x5c000000 + 2368 * 4320)	/* topaz splash framebuffer */
++	ldr		x0, [x20, BA_VIDEO_BASE]
++	cbz		x0, Lsweet_mark_done
++	MOV64	x1, (2368 * 4320)
++	add		x0, x0, x1
+ #else
+ 	MOV64	x0, (0x9c000000 + 2368 * 4320)
+ #endif
+@@ -534,6 +537,7 @@ Lsweet_mark_pixel:
+ 	subs	x2, x2, #1
+ 	b.ne	Lsweet_mark_row
+ 	dsb		sy
++Lsweet_mark_done:
+ #endif
+ 
+ 	// Set low reset vector before attempting any loads
+@@ -598,7 +602,12 @@ Lsweet_mark_pixel:
+ 	mov		x0, #(ARM_TTE_EMPTY)				// Load invalid entry template
+ 	mov		x1, x25								// Start at V=P pagetable root
+ 	mov		x2, #(TTE_PGENTRIES)				// Load number of entries per page
++#if defined(SWEET) && defined(TOPAZ_4K)
++	mov		x3, #20								// Zero all 20 bootstrap table pages
++	mul		x2, x2, x3
++#else
+ 	lsl		x2, x2, #2							// Shift by 2 for num entries on 4 pages
++#endif
+ 
+ Linvalidate_bootstrap:							// do {
+ 	str		x0, [x1], #(1 << TTE_SHIFT)			//   Invalidate and advance
+@@ -684,24 +693,38 @@ Lkernelcache_base_found:
+ 
+ #if defined(SWEET) && defined(TOPAZ_4K)
+ 	/*
+-	 * topaz splash framebuffer (0x5c000000, 1080x2400x4 = 10 MB) VA=PA as
+-	 * Normal-NC: six 2 MB blocks in an L2 table of its own (L1 index 1;
+-	 * RAM is at 0x140000000), for the early screen console.
++	 * Dynamic splash framebuffer from boot_args->Video.v_baseAddr (up to 7 x 2 MB
++	 * blocks covers non-2MB-aligned 1080x2400x4 framebuffers such as MT6768 LK's
++	 * 0x7e605000 as well as QEMU virt 0x9c000000 and topaz 0x5c000000).
++	 * Reuse an existing V=P L1->L2 table when the 1 GB slot is already mapped!
+ 	 */
++	ldr		x10, [x20, BA_VIDEO_BASE]
++	cbz		x10, Ltopaz_fb_done
++	MOV64	x11, ARM_TTE_BLOCK_L2_MASK
++	and		x10, x10, x11
++	mov		x12, #7
++Ltopaz_fb_block:
++	and		x11, x10, #(ARM_TT_L1_INDEX_MASK)
++	lsr		x11, x11, #(ARM_TT_L1_SHIFT)
++	ldr		x13, [x1, x11, lsl #(TTE_SHIFT)]
++	tbz		x13, #0, Ltopaz_fb_alloc_l2
++	MOV64	x11, ARM_TTE_TABLE_MASK
++	and		x13, x13, x11
++	b		Ltopaz_fb_have_l2
++Ltopaz_fb_alloc_l2:
+ 	add		x2, x2, PGBYTES
+-	MOV64	x10, 0x5c000000
+-	create_l1_table_entry x10, x1, x2, x11, x12, x13
++	create_l1_table_entry x10, x1, x2, x11, x13, x14
++	mov		x13, x2
++Ltopaz_fb_have_l2:
+ 	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
+ 	orr		x11, x11, x10
+-	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
+-	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
+-	add		x13, x2, x12, lsl #(TTE_SHIFT)
+-	mov		x12, #6
+-Ltopaz_fb_block:
+-	str		x11, [x13], #(1 << TTE_SHIFT)
+-	add		x11, x11, #(ARM_TT_L2_SIZE)
++	and		x14, x10, #(ARM_TT_L2_INDEX_MASK)
++	lsr		x14, x14, #(ARM_TT_L2_SHIFT)
++	str		x11, [x13, x14, lsl #(TTE_SHIFT)]
++	add		x10, x10, #(ARM_TT_L2_SIZE)
+ 	subs	x12, x12, #1
+ 	b.ne	Ltopaz_fb_block
++Ltopaz_fb_done:
+ #endif
+ 
+ #if defined(SWEET) && !defined(TOPAZ_4K)
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+index 9429767..2aabd8d 100644
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -32,6 +32,17 @@ extern unsigned char iso_font[256 * 16];
+ static unsigned int early_row, early_col;
+ static unsigned int early_started, early_disabled, early_panicking;
+ 
++void
++sweet_early_init(uint64_t base)
++{
++	if (base != 0) {
++		early_fb = (volatile uint32_t *)(uintptr_t)base;
++	} else {
++		early_disabled = 1;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
+ static void
+ sweet_early_clear_row(void)
+ {
+diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
+index d7a25f2..34a6b3f 100644
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -7,12 +7,14 @@
+ #include <stdint.h>
+ 
+ #if defined(SWEET)
++void sweet_early_init(uint64_t base);
+ void sweet_early_mark(unsigned int stage, const char *label);
+ void sweet_early_putc(char c);
+ void sweet_early_panic(const char *fmt, va_list *args);
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
+ #else
++static inline void sweet_early_init(uint64_t base) { (void)base; }
+ static inline void sweet_early_mark(unsigned int stage, const char *label)
+ {
+ 	(void)stage;
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+index cfeb976..d1bf2df 100644
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -34,7 +34,10 @@
+ #define __ARM_DEBUG__             7
+ #define __ARM_ENABLE_SWAP__       1
+ #define __ARM_V8_CRYPTO_EXTENSIONS__ 1
+-/* topaz: Cortex-A53/A73 have no PAN (ARMv8.1); MSR PAN is undefined there */
++/* topaz: Cortex-A53/A73 have no PAN (ARMv8.1); eos Cortex-A55/A75 are ARMv8.2 with PAN */
++#if defined(EOS)
++#define __ARM_PAN_AVAILABLE__     1
++#endif
+ #if !defined(TOPAZ_4K)
+ #define __ARM_16K_PG__            1
+ #else
+@@ -55,9 +58,14 @@
+ /*
+  * Qualcomm numbers the architected timer PPIs 1/2/3/0 (secure phys, phys,
+  * virt, hyp) instead of the usual 13/14/11/10: the virtual timer XNU uses
+- * (CNTV) is INTID 16 + 3 = 19.
++ * (CNTV) is INTID 16 + 3 = 19. MediaTek MT6768 (eos) and QEMU virt use the
++ * standard Arm PPI 11 -> INTID 27 (overridable via ADT virtual-timer-intid).
+  */
++#if defined(EOS)
++#define SWEET_VTIMER_INTID        27
++#else
+ #define SWEET_VTIMER_INTID        19
++#endif
+ #define SWEET_IPI_SGI             1       // SGI used for cross-CPU signals
+ 
+ #define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt

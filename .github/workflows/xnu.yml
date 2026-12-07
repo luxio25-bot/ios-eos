@@ -3,6 +3,14 @@ name: xnu
 on:
   workflow_dispatch:
     inputs:
+      target_profile:
+        description: Hardware & page-size profile (eos-4k for MT6768, topaz-4k, topaz-16k)
+        type: choice
+        options:
+          - eos-4k
+          - topaz-4k
+          - topaz-16k
+        default: eos-4k
       macos_version:
         description: macOS release whose xnu to build (13.5 = xnu-8796, iOS 16 era)
         default: "13.5"
@@ -16,14 +24,14 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "true"
   push:
-    branches: [main]
+    branches: [main, eos]
     paths:
       - "xnu/patches/**"
       - ".github/workflows/xnu.yml"
 
 
 concurrency:
-  group: xnu-${{ github.ref }}
+  group: xnu-${{ github.ref }}-${{ inputs.target_profile || 'auto' }}
   cancel-in-progress: true
 
 env:
@@ -32,6 +40,7 @@ env:
   MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
   MACHINE_CONFIG: ${{ inputs.machine_config || 'SWEET' }}
+  TARGET_PROFILE: ${{ inputs.target_profile || (github.ref_name == 'eos' && 'eos-4k' || 'topaz-16k') }}
   # ccache: xnu is ~2000 compiles; a patch usually changes a few of them
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_BASEDIR: ${{ github.workspace }}
@@ -49,6 +58,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Configure target profile
+        run: |
+          echo "Selected TARGET_PROFILE=$TARGET_PROFILE"
+          case "$TARGET_PROFILE" in
+            eos-4k)
+              echo "EOS=1" >> "$GITHUB_ENV"
+              echo "TOPAZ_4K=1" >> "$GITHUB_ENV"
+              echo "FIREHOSE_ARCH_FLAG=-march=armv8.2-a+crypto" >> "$GITHUB_ENV"
+              ;;
+            topaz-4k)
+              echo "EOS=0" >> "$GITHUB_ENV"
+              echo "TOPAZ_4K=1" >> "$GITHUB_ENV"
+              echo "FIREHOSE_ARCH_FLAG=-mcpu=cortex-a53" >> "$GITHUB_ENV"
+              ;;
+            *)
+              echo "EOS=0" >> "$GITHUB_ENV"
+              echo "TOPAZ_4K=0" >> "$GITHUB_ENV"
+              echo "FIREHOSE_ARCH_FLAG=-mcpu=cortex-a53" >> "$GITHUB_ENV"
+              ;;
+          esac
+
       - name: Fetch build script
         run: |
           git init -q dxb
@@ -56,11 +86,9 @@ jobs:
           git -C dxb checkout -q FETCH_HEAD
           # 12.5-14.3 use the top-level patches dir; ours go next to blacktop's
           cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
-          # libfirehose_kernel is built arm64e-only; the SWEET kernel is plain arm64.
-          # topaz: Cortex-A53/A73 (ARMv8.0), so the same -mcpu as the kernel
-          # (clang's apple-m1 default emits LSE atomics and LDAPR)
-          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="arm64" VALID_ARCHS="arm64" OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"/' dxb/build.sh
-          grep -c 'OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"' dxb/build.sh
+          # libfirehose_kernel is built arm64e-only; the SWEET/EOS kernel is plain arm64.
+          sed -i '' "s/ARCHS=\"x86_64 arm64e\" VALID_ARCHS=\"x86_64 arm64e\"/ARCHS=\"arm64\" VALID_ARCHS=\"arm64\" OTHER_CFLAGS=\"-mkernel -nostdinc -Wno-packed $FIREHOSE_ARCH_FLAG\"/" dxb/build.sh
+          grep -c "OTHER_CFLAGS=\"-mkernel -nostdinc -Wno-packed $FIREHOSE_ARCH_FLAG\"" dxb/build.sh
           # xnu's makedefs take CC/CXX from the environment dxb exports; xcodebuild
           # (mig, ctf tools) needs a single executable, so point at wrappers
           sed -i '' 's|export CC="$(xcrun -find clang)"|export CC="$CCACHE_WRAP/clang"|; s|export CXX="$(xcrun -find clang++)"|export CXX="$CCACHE_WRAP/clang++"|' dxb/build.sh
@@ -81,8 +109,9 @@ jobs:
           xcodebuild -version
           xcrun --find iig
           mkdir -p "$CCACHE_WRAP"
+          # Skip ccache for .s assembly inputs: assym.s changes layout between 16K and 4K/AMP
           for t in clang clang++; do
-            printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            printf '#!/bin/sh\nfor a; do case "$a" in *.s) exec %s "$@";; esac; done\nexec ccache %s "$@"\n' "$(xcrun -find $t)" "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
             chmod +x "$CCACHE_WRAP/$t"
           done
           cat "$CCACHE_WRAP/clang"
@@ -91,9 +120,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu.yml') }}
+          key: ccache-${{ env.TARGET_PROFILE }}-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu.yml') }}
           restore-keys: |
-            ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
+            ccache-${{ env.TARGET_PROFILE }}-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
 
       - name: Build
         working-directory: dxb
@@ -101,6 +130,7 @@ jobs:
           # keep going after errors so one run reports every compile failure
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: |
+          echo "Building XNU with TARGET_PROFILE=$TARGET_PROFILE EOS=$EOS TOPAZ_4K=$TOPAZ_4K"
           ccache -z
           bash build.sh
           ccache -s
@@ -144,6 +174,7 @@ jobs:
         run: |
           mkdir -p out
           cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          printf 'target_profile=%s\neos=%s\ntopaz_4k=%s\n' "$TARGET_PROFILE" "$EOS" "$TOPAZ_4K" > out/BUILD_PROFILE.txt
           ls -la out
           (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
 
