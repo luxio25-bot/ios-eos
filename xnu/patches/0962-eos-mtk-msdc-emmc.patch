@@ -1,0 +1,1395 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index c2864ab..0e2ec17 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
++bsd/dev/eos_msdc.c			standard
+ bsd/dev/redwood_sta.c		standard
+ bsd/dev/redwood_net.c		standard
+ bsd/dev/redwood_apple80211.c	standard
+diff --git a/bsd/dev/eos_msdc.c b/bsd/dev/eos_msdc.c
+new file mode 100644
+index 0000000..82a7d4b
+--- /dev/null
++++ b/bsd/dev/eos_msdc.c
+@@ -0,0 +1,1267 @@
++/*
++ * EOS internal eMMC 5.1 driver for MediaTek MSDC0 (msdc@11230000, MT6768).
++ *
++ * MediaTek Little Kernel (lk.img) boots our image from the eMMC User Data Area
++ * and leaves msdc0 clocked, HS200/HS400 pad-tuned (msdc0_top@11cd0000), 8-bit
++ * wide, with the card selected in Transfer state at RCA = 1 (512-byte sector
++ * addressing). This driver takes over msdc0 in pure polled PIO mode (no DMA,
++ * no GIC IRQ, preserving LK's clock/tuning bits [21:8] in MSDC_CFG).
++ *
++ * Safety & bring-up modes:
++ *   - Read-only by default (em.writable = false). Writes are blocked unless
++ *     boot-arg emmcrw=1 is explicitly set, and are fenced strictly inside the
++ *     target GPT partition (refusing LBA < 64 and LBA >= gpt_alt - 64) with a
++ *     background GPT CRC32 watchdog thread.
++ *   - Boot-arg emmcprobe=1 runs a 100% read-only diagnostic (LBA 0 MBR, LBA 1
++ *     GPT header, LBA 2..33 partition table summary) even when booting from a
++ *     RAMDisk (rd=md0). If /eos-msdc is absent (e.g. QEMU --target qemu-eos),
++ *     it logs and returns immediately without blocking boot.
++ *   - Exposes both /dev/emmcroot0 (/dev/remmcroot0) and /dev/ufsroot0
++ *     (/dev/rufsroot0) so rd=emmcroot0 and rd=ufsroot0 both work seamlessly.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET) && defined(EOS)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++#include <libkern/OSAtomic.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void sweet_sample_start(void);
++
++/*
++ * MT6768 MSDC0 register offsets & bitfields (verified against base_0.dts and
++ * V14.0.8.0.TKUEUXM lk.img disassembly at 0x4c464380..0x4c4678f0).
++ */
++#define MSDC_CFG                0x00u
++#define MSDC_IOCON              0x04u
++#define MSDC_PS                 0x08u
++#define MSDC_INT                0x0cu
++#define MSDC_INTEN              0x10u
++#define MSDC_FIFOCS             0x14u
++#define MSDC_TXDATA             0x18u
++#define MSDC_RXDATA             0x1cu
++#define SDC_CFG                 0x30u
++#define SDC_CMD                 0x34u
++#define SDC_ARG                 0x38u
++#define SDC_STS                 0x3cu
++#define SDC_RESP0               0x40u
++#define SDC_RESP1               0x44u
++#define SDC_RESP2               0x48u
++#define SDC_RESP3               0x4cu
++#define SDC_BLK_NUM             0x50u
++#define SDC_ACMD_RESP           0x80u
++#define MSDC_DMA_CTRL           0x98u
++#define MSDC_DMA_CFG            0x9cu
++
++/* MSDC_CFG (0x00) */
++#define MSDC_CFG_MODE           (1u << 0)       /* 1 = SD/MMC mode */
++#define MSDC_CFG_CKPDN          (1u << 1)
++#define MSDC_CFG_RST            (1u << 2)
++#define MSDC_CFG_PIO            (1u << 3)       /* 1 = PIO, 0 = DMA */
++#define MSDC_CFG_CKSTB          (1u << 7)
++
++/* MSDC_PS (0x08) */
++#define MSDC_PS_DAT0            (1u << 16)      /* 1 = DAT0 released (not busy) */
++
++/* MSDC_INT (0x0c, W1C) */
++#define MSDC_INT_ACMDRDY        (1u << 3)
++#define MSDC_INT_ACMDTMO        (1u << 4)
++#define MSDC_INT_ACMDCRCERR     (1u << 5)
++#define MSDC_INT_CMDRDY         (1u << 8)
++#define MSDC_INT_CMDTMO         (1u << 9)
++#define MSDC_INT_RSPCRCERR      (1u << 10)
++#define MSDC_INT_XFER_COMPL     (1u << 12)
++#define MSDC_INT_DATTMO         (1u << 14)
++#define MSDC_INT_DATCRCERR      (1u << 15)
++
++#define MSDC_CMD_INTS           (MSDC_INT_CMDRDY | MSDC_INT_CMDTMO | MSDC_INT_RSPCRCERR)
++#define MSDC_ACMD_INTS          (MSDC_INT_ACMDRDY | MSDC_INT_ACMDTMO | MSDC_INT_ACMDCRCERR)
++#define MSDC_DAT_INTS           (MSDC_INT_XFER_COMPL | MSDC_INT_DATTMO | MSDC_INT_DATCRCERR | \
++                                 MSDC_INT_ACMDTMO | MSDC_INT_ACMDCRCERR)
++
++/* MSDC_FIFOCS (0x14) */
++#define MSDC_FIFOCS_RXCNT(v)    ((v) & 0xffu)
++#define MSDC_FIFOCS_TXCNT(v)    (((v) >> 16) & 0xffu)
++#define MSDC_FIFOCS_CLR         (1u << 31)
++#define MSDC_FIFO_SZ            128u
++#define MSDC_FIFO_THD           64u
++
++/* SDC_CFG (0x30) */
++#define SDC_CFG_DTOC_MASK       (0xffu << 24)
++
++/* SDC_CMD (0x34) */
++#define SDC_CMD_RSPTYP_NONE     (0u << 7)
++#define SDC_CMD_RSPTYP_R1       (1u << 7)
++#define SDC_CMD_RSPTYP_R2       (2u << 7)
++#define SDC_CMD_RSPTYP_R3       (3u << 7)
++#define SDC_CMD_RSPTYP_R1B      (7u << 7)
++#define SDC_CMD_DTYPE_SINGLE    (1u << 11)
++#define SDC_CMD_DTYPE_MULTI     (2u << 11)
++#define SDC_CMD_RW_WRITE        (1u << 13)
++#define SDC_CMD_STOP            (1u << 14)
++#define SDC_CMD_BLKLEN(n)       (((uint32_t)(n) & 0xfffu) << 16)
++#define SDC_CMD_ATOCMD12        (1u << 28)
++
++/* SDC_STS (0x3c) */
++#define SDC_STS_SDCBUSY         (1u << 0)
++#define SDC_STS_CMDBUSY         (1u << 1)
++
++/* MSDC_DMA_CTRL (0x98) / MSDC_DMA_CFG (0x9c) */
++#define MSDC_DMA_CTRL_STOP      (1u << 1)
++#define MSDC_DMA_CFG_STS        (1u << 0)
++
++/* Standard MMC commands & R1 status fields */
++#define MMC_CMD12_STOP          12u
++#define MMC_CMD13_SEND_STATUS   13u
++#define MMC_CMD17_READ_SINGLE   17u
++#define MMC_CMD18_READ_MULTIPLE 18u
++#define MMC_CMD24_WRITE_SINGLE  24u
++#define MMC_CMD25_WRITE_MULT    25u
++
++#define R1_READY_FOR_DATA       (1u << 8)
++#define R1_CURRENT_STATE(r)     (((r) >> 9) & 0xfu)
++#define R1_STATE_TRAN           4u
++#define R1_ERROR_MASK           0xfdf98008u
++
++#define EMMC_BLOCK              512u
++#define EMMC_MAX_LOGICAL_BLOCK  4096u
++#define EMMC_BOUNCE_SIZE        (128u << 10)    /* 128 KiB = 256 sectors = 1024 GPT entries */
++#define EMMC_PIO_MAX_BLKS       128u            /* 64 KiB per multi-block PIO command */
++#define EMMC_GPT_FENCE_LBA      64ull           /* protect LBA 0..63 and backup GPT tail */
++
++#define MSDC_CMD_TIMEOUT_US     500000u         /* 500 ms */
++#define MSDC_DAT_TIMEOUT_US     2000000u        /* 2 s */
++
++static uint8_t emmc_bounce[EMMC_BOUNCE_SIZE] __attribute__((aligned(16)));
++
++static struct {
++	vm_offset_t regs;
++	uint64_t phys_base;
++	uint32_t rca;
++	uint64_t first_block;                   /* target GPT partition start (512B LBA) */
++	uint64_t nblocks;                       /* target GPT partition length (512B LBAs) */
++	uint32_t secsize;                       /* BSD logical sector size (512..4096) */
++	uint64_t gpt_alt;                       /* backup GPT header LBA */
++	uint32_t gpt_hcrc, gpt_ecrc, gpt_bhcrc;
++	bool host_ready;
++	bool probed;
++	bool root_ready;
++	bool writable;                          /* false unless boot-arg emmcrw=1 */
++	int bmajor, cmajor;
++	dev_t bdev;
++} em;
++
++static int eos_gpt_chan;
++static LCK_GRP_DECLARE(eos_msdc_grp, "eos_msdc");
++static LCK_MTX_DECLARE(eos_msdc_lock, &eos_msdc_grp);
++
++static struct {
++	char name[37];
++	uint64_t first;
++	uint64_t nblocks;
++} emmc_part_cache[8];
++static unsigned emmc_part_cached;
++
++/* Strict MMIO accessors with full hardware DSB + compiler memory barrier. */
++static inline void
++msdc_mb(void)
++{
++	__builtin_arm_dsb(0xf);
++	OSMemoryBarrier();
++}
++
++static inline uint32_t
++msdc_rd32(uint32_t off)
++{
++	msdc_mb();
++	uint32_t v = *(volatile const uint32_t *)(em.regs + off);
++	msdc_mb();
++	return v;
++}
++
++static inline void
++msdc_wr32(uint32_t off, uint32_t v)
++{
++	msdc_mb();
++	*(volatile uint32_t *)(em.regs + off) = v;
++	msdc_mb();
++}
++
++static inline uint8_t
++msdc_rd8(uint32_t off)
++{
++	msdc_mb();
++	uint8_t v = *(volatile const uint8_t *)(em.regs + off);
++	msdc_mb();
++	return v;
++}
++
++static inline void
++msdc_wr8(uint32_t off, uint8_t v)
++{
++	msdc_mb();
++	*(volatile uint8_t *)(em.regs + off) = v;
++	msdc_mb();
++}
++
++static int
++msdc_clr_fifo(void)
++{
++	msdc_wr32(MSDC_FIFOCS, msdc_rd32(MSDC_FIFOCS) | MSDC_FIFOCS_CLR);
++	for (uint32_t us = 0; us < 10000u; us++) {
++		if ((msdc_rd32(MSDC_FIFOCS) & MSDC_FIFOCS_CLR) == 0) {
++			return 0;
++		}
++		delay(1);
++	}
++	printf("EOS MSDC: FIFO clear timeout (FIFOCS=0x%08x)\n", msdc_rd32(MSDC_FIFOCS));
++	return ETIMEDOUT;
++}
++
++static int
++msdc_reset_hw(void)
++{
++	msdc_wr32(MSDC_CFG, msdc_rd32(MSDC_CFG) | MSDC_CFG_RST);
++	for (uint32_t us = 0; us < 10000u; us++) {
++		if ((msdc_rd32(MSDC_CFG) & MSDC_CFG_RST) == 0) {
++			return 0;
++		}
++		delay(1);
++	}
++	printf("EOS MSDC: controller reset timeout (CFG=0x%08x)\n", msdc_rd32(MSDC_CFG));
++	return ETIMEDOUT;
++}
++
++static int
++msdc_wait_not_busy(uint32_t mask, uint32_t timeout_us)
++{
++	for (uint32_t us = 0; us < timeout_us; us++) {
++		if ((msdc_rd32(SDC_STS) & mask) == 0) {
++			return 0;
++		}
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++static int
++msdc_wait_dat0_high(uint32_t timeout_us)
++{
++	for (uint32_t us = 0; us < timeout_us; us++) {
++		if (msdc_rd32(MSDC_PS) & MSDC_PS_DAT0) {
++			return 0;
++		}
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++/*
++ * Issue one raw SDC_CMD and poll MSDC_INT for command completion only
++ * (preserving any early XFER_COMPL / DAT* bits in MSDC_INT for PIO).
++ */
++static int
++msdc_send_cmd(uint32_t rawcmd, uint32_t arg, uint32_t *resp0_out)
++{
++	uint32_t cmd_idx = rawcmd & 0x3fu;
++	uint32_t busy_mask = (cmd_idx == MMC_CMD12_STOP || cmd_idx == MMC_CMD13_SEND_STATUS) ?
++	    SDC_STS_CMDBUSY : (SDC_STS_SDCBUSY | SDC_STS_CMDBUSY);
++
++	if (msdc_wait_not_busy(busy_mask, MSDC_CMD_TIMEOUT_US) != 0) {
++		printf("EOS MSDC: CMD%u busy timeout (SDC_STS=0x%08x)\n",
++		    cmd_idx, msdc_rd32(SDC_STS));
++		return ETIMEDOUT;
++	}
++
++	/* Clear only stale command status bits before launching the command. */
++	uint32_t stale = msdc_rd32(MSDC_INT) & (MSDC_CMD_INTS | MSDC_ACMD_INTS);
++	if (stale) {
++		msdc_wr32(MSDC_INT, stale);
++	}
++
++	msdc_wr32(SDC_ARG, arg);
++	msdc_wr32(SDC_CMD, rawcmd);
++
++	uint32_t got = 0;
++	for (uint32_t us = 0; us < MSDC_CMD_TIMEOUT_US; us++) {
++		uint32_t ints = msdc_rd32(MSDC_INT);
++		got = ints & MSDC_CMD_INTS;
++		if (got) {
++			/* Acknowledge ONLY the command bits so XFER_COMPL/DAT* remain visible. */
++			msdc_wr32(MSDC_INT, got);
++			break;
++		}
++		delay(1);
++	}
++	if (!got) {
++		printf("EOS MSDC: CMD%u wait timeout (INT=0x%08x STS=0x%08x)\n",
++		    cmd_idx, msdc_rd32(MSDC_INT), msdc_rd32(SDC_STS));
++		return ETIMEDOUT;
++	}
++	if (got & MSDC_INT_RSPCRCERR) {
++		printf("EOS MSDC: CMD%u response CRC error (INT=0x%08x)\n", cmd_idx, got);
++		return EIO;
++	}
++	if (got & MSDC_INT_CMDTMO) {
++		printf("EOS MSDC: CMD%u response timeout (INT=0x%08x)\n", cmd_idx, got);
++		return ETIMEDOUT;
++	}
++
++	if ((rawcmd & (7u << 7)) == SDC_CMD_RSPTYP_R1B) {
++		if (msdc_wait_dat0_high(MSDC_DAT_TIMEOUT_US) != 0) {
++			printf("EOS MSDC: CMD%u R1b DAT0 busy timeout (PS=0x%08x)\n",
++			    cmd_idx, msdc_rd32(MSDC_PS));
++			return ETIMEDOUT;
++		}
++	}
++
++	uint32_t r0 = msdc_rd32(SDC_RESP0);
++	if (resp0_out) {
++		*resp0_out = r0;
++	}
++	return 0;
++}
++
++static void
++msdc_abort_recover(void)
++{
++	uint32_t r1 = 0;
++	(void)msdc_reset_hw();
++	(void)msdc_clr_fifo();
++	msdc_wr32(MSDC_INT, msdc_rd32(MSDC_INT));
++	(void)msdc_send_cmd(MMC_CMD12_STOP | SDC_CMD_RSPTYP_R1B | SDC_CMD_STOP, 0, &r1);
++	(void)msdc_reset_hw();
++	(void)msdc_clr_fifo();
++	msdc_wr32(MSDC_INT, msdc_rd32(MSDC_INT));
++}
++
++static int
++msdc_card_status(uint32_t *r1_out)
++{
++	return msdc_send_cmd(MMC_CMD13_SEND_STATUS | SDC_CMD_RSPTYP_R1, em.rca << 16, r1_out);
++}
++
++/*
++ * Drain nbytes from MSDC_RXDATA (0x1c) in PIO mode, mirroring lk.img's
++ * msdc_pio_read() loop (0x4c464954..0x4c464a90).
++ */
++static int
++msdc_pio_drain_rx(uint8_t *dst, uint32_t nbytes, bool multi)
++{
++	uint32_t left = nbytes;
++	uint32_t idle_us = 0;
++	bool saw_compl = false;
++
++	while (left > 0) {
++		uint32_t ints = msdc_rd32(MSDC_INT);
++		uint32_t dat_ints = ints & (MSDC_DAT_INTS | MSDC_INT_ACMDRDY);
++		if (dat_ints) {
++			msdc_wr32(MSDC_INT, dat_ints);
++			if (dat_ints & (MSDC_INT_DATCRCERR | MSDC_INT_ACMDCRCERR)) {
++				printf("EOS MSDC: PIO RX CRC error (INT=0x%08x left=%u)\n",
++				    dat_ints, left);
++				return EIO;
++			}
++			if (dat_ints & (MSDC_INT_DATTMO | MSDC_INT_ACMDTMO)) {
++				printf("EOS MSDC: PIO RX data timeout (INT=0x%08x left=%u FIFOCS=0x%08x)\n",
++				    dat_ints, left, msdc_rd32(MSDC_FIFOCS));
++				return ETIMEDOUT;
++			}
++			if (dat_ints & MSDC_INT_XFER_COMPL) {
++				saw_compl = true;
++			}
++		}
++
++		uint32_t rxcnt = MSDC_FIFOCS_RXCNT(msdc_rd32(MSDC_FIFOCS));
++		uint32_t take = 0;
++		if (left >= MSDC_FIFO_THD && rxcnt >= MSDC_FIFO_THD) {
++			take = MSDC_FIFO_THD;
++		} else if (left < MSDC_FIFO_THD && rxcnt >= left) {
++			take = left;
++		} else if (saw_compl && rxcnt > 0) {
++			take = MIN(left, rxcnt);
++		}
++
++		if (take > 0) {
++			idle_us = 0;
++			while (take >= 4u) {
++				uint32_t w = msdc_rd32(MSDC_RXDATA);
++				memcpy(dst, &w, 4);
++				dst += 4;
++				left -= 4u;
++				take -= 4u;
++			}
++			while (take > 0) {
++				*dst++ = msdc_rd8(MSDC_RXDATA);
++				left--;
++				take--;
++			}
++			continue;
++		}
++
++		delay(1);
++		if (++idle_us > MSDC_DAT_TIMEOUT_US) {
++			printf("EOS MSDC: PIO RX stall (left=%u/%u FIFOCS=0x%08x INT=0x%08x STS=0x%08x)\n",
++			    left, nbytes, msdc_rd32(MSDC_FIFOCS), msdc_rd32(MSDC_INT), msdc_rd32(SDC_STS));
++			return ETIMEDOUT;
++		}
++	}
++
++	/* Wait for XFER_COMPL (and Auto-CMD12 on multi-block) + SDCBUSY clear. */
++	for (uint32_t us = 0; us < MSDC_CMD_TIMEOUT_US; us++) {
++		uint32_t ints = msdc_rd32(MSDC_INT);
++		if (ints & (MSDC_DAT_INTS | MSDC_ACMD_INTS)) {
++			msdc_wr32(MSDC_INT, ints & (MSDC_DAT_INTS | MSDC_ACMD_INTS));
++			if (ints & (MSDC_INT_DATCRCERR | MSDC_INT_ACMDCRCERR | MSDC_INT_DATTMO | MSDC_INT_ACMDTMO)) {
++				return EIO;
++			}
++			if (ints & MSDC_INT_XFER_COMPL) {
++				saw_compl = true;
++			}
++		}
++		if ((saw_compl || !multi) && (msdc_rd32(SDC_STS) & (SDC_STS_SDCBUSY | SDC_STS_CMDBUSY)) == 0) {
++			return 0;
++		}
++		delay(1);
++	}
++	return 0;
++}
++
++/*
++ * Feed nbytes into MSDC_TXDATA (0x18) in PIO mode, mirroring lk.img's
++ * msdc_pio_write() loop (0x4c464adc..0x4c464ba6).
++ */
++static int
++msdc_pio_feed_tx(const uint8_t *src, uint32_t nbytes)
++{
++	uint32_t left = nbytes;
++	uint32_t idle_us = 0;
++
++	while (left > 0) {
++		uint32_t ints = msdc_rd32(MSDC_INT);
++		uint32_t err_ints = ints & (MSDC_INT_DATCRCERR | MSDC_INT_DATTMO |
++		    MSDC_INT_ACMDCRCERR | MSDC_INT_ACMDTMO);
++		if (err_ints) {
++			msdc_wr32(MSDC_INT, err_ints);
++			printf("EOS MSDC: PIO TX error (INT=0x%08x left=%u)\n", err_ints, left);
++			return EIO;
++		}
++
++		uint32_t txcnt = MSDC_FIFOCS_TXCNT(msdc_rd32(MSDC_FIFOCS));
++		if (txcnt == 0) {
++			idle_us = 0;
++			uint32_t push = MIN(left, MSDC_FIFO_SZ);
++			while (push >= 4u) {
++				uint32_t w;
++				memcpy(&w, src, 4);
++				msdc_wr32(MSDC_TXDATA, w);
++				src += 4;
++				left -= 4u;
++				push -= 4u;
++			}
++			while (push > 0) {
++				msdc_wr8(MSDC_TXDATA, *src++);
++				left--;
++				push--;
++			}
++			continue;
++		}
++
++		delay(1);
++		if (++idle_us > MSDC_DAT_TIMEOUT_US) {
++			printf("EOS MSDC: PIO TX stall (left=%u FIFOCS=0x%08x)\n",
++			    left, msdc_rd32(MSDC_FIFOCS));
++			return ETIMEDOUT;
++		}
++	}
++
++	/* Wait for XFER_COMPL, SDCBUSY clear, and card DAT0 programming busy clear. */
++	bool done = false;
++	for (uint32_t us = 0; us < MSDC_DAT_TIMEOUT_US; us++) {
++		uint32_t ints = msdc_rd32(MSDC_INT);
++		if (ints & (MSDC_DAT_INTS | MSDC_ACMD_INTS)) {
++			msdc_wr32(MSDC_INT, ints & (MSDC_DAT_INTS | MSDC_ACMD_INTS));
++			if (ints & (MSDC_INT_DATCRCERR | MSDC_INT_ACMDCRCERR | MSDC_INT_DATTMO | MSDC_INT_ACMDTMO)) {
++				return EIO;
++			}
++			if (ints & MSDC_INT_XFER_COMPL) {
++				done = true;
++			}
++		}
++		if (done &&
++		    (msdc_rd32(SDC_STS) & (SDC_STS_SDCBUSY | SDC_STS_CMDBUSY)) == 0 &&
++		    (msdc_rd32(MSDC_PS) & MSDC_PS_DAT0) != 0) {
++			return 0;
++		}
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++static int
++msdc_read_blocks_once(uint32_t lba, uint32_t count, uint8_t *dst)
++{
++	if (msdc_clr_fifo() != 0) {
++		return EIO;
++	}
++	msdc_wr32(MSDC_INT, msdc_rd32(MSDC_INT));
++	msdc_wr32(SDC_BLK_NUM, count);
++
++	bool multi = (count > 1u);
++	uint32_t rawcmd = (multi ? (MMC_CMD18_READ_MULTIPLE | SDC_CMD_DTYPE_MULTI | SDC_CMD_ATOCMD12) :
++	    (MMC_CMD17_READ_SINGLE | SDC_CMD_DTYPE_SINGLE)) |
++	    SDC_CMD_RSPTYP_R1 | SDC_CMD_BLKLEN(EMMC_BLOCK);
++
++	uint32_t r1 = 0;
++	int err = msdc_send_cmd(rawcmd, lba, &r1);
++	if (err != 0) {
++		return err;
++	}
++	if (r1 & R1_ERROR_MASK) {
++		printf("EOS MSDC: READ LBA 0x%x R1 error 0x%08x\n", lba, r1);
++		return EIO;
++	}
++	return msdc_pio_drain_rx(dst, count * EMMC_BLOCK, multi);
++}
++
++static int
++msdc_pio_read_blocks(uint64_t lba, uint32_t count, void *dst)
++{
++	if (count == 0) {
++		return 0;
++	}
++	if (lba > UINT32_MAX || count > UINT32_MAX - (uint32_t)lba) {
++		return EINVAL;
++	}
++
++	uint8_t *out = (uint8_t *)dst;
++	uint32_t cur_lba = (uint32_t)lba;
++	uint32_t rem = count;
++
++	while (rem > 0) {
++		uint32_t chunk = MIN(rem, EMMC_PIO_MAX_BLKS);
++		int err = msdc_read_blocks_once(cur_lba, chunk, out);
++		if (err != 0) {
++			msdc_abort_recover();
++			err = msdc_read_blocks_once(cur_lba, chunk, out);
++			if (err != 0) {
++				msdc_abort_recover();
++				return err;
++			}
++		}
++		out += chunk * EMMC_BLOCK;
++		cur_lba += chunk;
++		rem -= chunk;
++	}
++	return 0;
++}
++
++static int
++msdc_pio_write_blocks(uint64_t lba, uint32_t count, const void *src)
++{
++	/* Strict triple write fence: emmcrw=1, GPT guard zones, and partition bounds. */
++	if (!em.writable || !em.nblocks || count == 0 ||
++	    lba < EMMC_GPT_FENCE_LBA ||
++	    (em.gpt_alt && lba + count - 1ull >= em.gpt_alt - EMMC_GPT_FENCE_LBA) ||
++	    lba < em.first_block || lba - em.first_block >= em.nblocks ||
++	    count > em.nblocks - (lba - em.first_block) ||
++	    lba > UINT32_MAX || count > UINT32_MAX - (uint32_t)lba) {
++		printf("EOS MSDC: refusing write of %u blocks at LBA 0x%llx (writable=%d)\n",
++		    count, lba, em.writable);
++		return EPERM;
++	}
++
++	const uint8_t *in = (const uint8_t *)src;
++	uint32_t cur_lba = (uint32_t)lba;
++	uint32_t rem = count;
++
++	while (rem > 0) {
++		uint32_t chunk = MIN(rem, EMMC_PIO_MAX_BLKS);
++		if (msdc_clr_fifo() != 0) {
++			return EIO;
++		}
++		msdc_wr32(MSDC_INT, msdc_rd32(MSDC_INT));
++		msdc_wr32(SDC_BLK_NUM, chunk);
++
++		bool multi = (chunk > 1u);
++		uint32_t rawcmd = (multi ? (MMC_CMD25_WRITE_MULT | SDC_CMD_DTYPE_MULTI | SDC_CMD_ATOCMD12) :
++		    (MMC_CMD24_WRITE_SINGLE | SDC_CMD_DTYPE_SINGLE)) |
++		    SDC_CMD_RW_WRITE | SDC_CMD_RSPTYP_R1 | SDC_CMD_BLKLEN(EMMC_BLOCK);
++
++		uint32_t r1 = 0;
++		int err = msdc_send_cmd(rawcmd, cur_lba, &r1);
++		if (err == 0 && (r1 & R1_ERROR_MASK)) {
++			printf("EOS MSDC: WRITE LBA 0x%x R1 error 0x%08x\n", cur_lba, r1);
++			err = EIO;
++		}
++		if (err == 0) {
++			err = msdc_pio_feed_tx(in, chunk * EMMC_BLOCK);
++		}
++		if (err != 0) {
++			msdc_abort_recover();
++			return err;
++		}
++		in += chunk * EMMC_BLOCK;
++		cur_lba += chunk;
++		rem -= chunk;
++	}
++	return 0;
++}
++
++static int
++msdc_ensure_host_ready(bool quiet_if_absent)
++{
++	if (em.host_ready) {
++		return 0;
++	}
++
++	DTEntry node;
++	uintptr_t const *reg = NULL;
++	uint32_t const *rca_prop = NULL;
++	unsigned int prop_sz = 0;
++
++	if (SecureDTLookupEntry(NULL, "/eos-msdc", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &prop_sz) != kSuccess ||
++	    prop_sz < 2 * sizeof(uintptr_t)) {
++		if (!quiet_if_absent) {
++			printf("EOS MSDC: no /eos-msdc node, skipping\n");
++		}
++		return ENXIO;
++	}
++
++	em.rca = 1u;
++	if (SecureDTGetProperty(node, "rca", (void const **)&rca_prop, &prop_sz) == kSuccess &&
++	    prop_sz >= sizeof(uint32_t) && *rca_prop != 0) {
++		em.rca = *rca_prop;
++	}
++
++	if (!em.regs) {
++		em.phys_base = (uint64_t)reg[0];
++		em.regs = ml_io_map(reg[0], reg[1]);
++		if (!em.regs) {
++			printf("EOS MSDC: ml_io_map(0x%llx) failed\n", em.phys_base);
++			return ENOMEM;
++		}
++	}
++
++	uint32_t cfg0 = msdc_rd32(MSDC_CFG);
++	uint32_t iocon0 = msdc_rd32(MSDC_IOCON);
++	uint32_t sdc0 = msdc_rd32(SDC_CFG);
++	uint32_t ps0 = msdc_rd32(MSDC_PS);
++	uint32_t dmacfg0 = msdc_rd32(MSDC_DMA_CFG);
++	printf("EOS MSDC: host@0x%llx CFG=0x%08x IOCON=0x%08x SDC_CFG=0x%08x PS=0x%08x DMA=0x%08x\n",
++	    em.phys_base, cfg0, iocon0, sdc0, ps0, dmacfg0);
++
++	if (cfg0 == 0 || cfg0 == 0xffffffffu || (cfg0 & MSDC_CFG_MODE) == 0) {
++		printf("EOS MSDC: host not initialized in MMC mode by LK (CFG=0x%08x)\n", cfg0);
++		return ENXIO;
++	}
++
++	/* Mask interrupts, stop any residual DMA, and assert PIO mode preserving clock/tuning. */
++	msdc_wr32(MSDC_INTEN, 0);
++	if (dmacfg0 & MSDC_DMA_CFG_STS) {
++		msdc_wr32(MSDC_DMA_CTRL, msdc_rd32(MSDC_DMA_CTRL) | MSDC_DMA_CTRL_STOP);
++		for (uint32_t us = 0; us < 100000u; us++) {
++			if ((msdc_rd32(MSDC_DMA_CFG) & MSDC_DMA_CFG_STS) == 0) {
++				break;
++			}
++			delay(1);
++		}
++	}
++	msdc_wr32(MSDC_CFG, msdc_rd32(MSDC_CFG) | MSDC_CFG_PIO);
++	msdc_wr32(SDC_CFG, (msdc_rd32(SDC_CFG) & ~SDC_CFG_DTOC_MASK) | (0xffu << 24));
++	(void)msdc_clr_fifo();
++	msdc_wr32(MSDC_INT, msdc_rd32(MSDC_INT));
++
++	uint32_t r1 = 0;
++	int err = msdc_card_status(&r1);
++	if (err == 0 && (R1_CURRENT_STATE(r1) == 5u || R1_CURRENT_STATE(r1) == 6u)) {
++		msdc_abort_recover();
++		err = msdc_card_status(&r1);
++	}
++	if (err != 0) {
++		printf("EOS MSDC: CMD13(RCA=%u) failed (%d)\n", em.rca, err);
++		return err;
++	}
++	uint32_t st = R1_CURRENT_STATE(r1);
++	printf("EOS MSDC: CMD13(RCA=%u) R1=0x%08x state=%u ready=%u\n",
++	    em.rca, r1, st, (r1 & R1_READY_FOR_DATA) ? 1u : 0u);
++	if (st != R1_STATE_TRAN) {
++		printf("EOS MSDC: eMMC not in TRAN state (state=%u)\n", st);
++		return ENXIO;
++	}
++
++	em.secsize = DEV_BSIZE;
++	em.writable = false;
++	em.host_ready = true;
++	return 0;
++}
++
++static bool
++eos_is_key_gpt_part(const char *name)
++{
++	static const char *const keys[] = {
++		"preloader", "lk", "lk_a", "lk_b",
++		"boot", "boot_a", "boot_b",
++		"dtbo", "dtbo_a", "dtbo_b",
++		"vbmeta", "vbmeta_a",
++		"md1img", "md1img_a",
++		"nvram", "persist", "metadata",
++		"super", "userdata"
++	};
++	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++		if (strcmp(name, keys[i]) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++eos_decode_gpt_name(const uint8_t *e, char out_name[37])
++{
++	unsigned c;
++	for (c = 0; c < 36u; c++) {
++		uint16_t ch = (uint16_t)(e[56 + 2 * c] | ((uint16_t)e[57 + 2 * c] << 8));
++		if (ch == 0 || ch > 0x7fu) {
++			break;
++		}
++		out_name[c] = (char)ch;
++	}
++	out_name[c] = '\0';
++}
++
++/*
++ * Read-only diagnostic hook triggered by boot-arg emmcprobe=1 (works safely
++ * with rd=md0 RAMDisk root; zero writes, non-blocking on QEMU).
++ */
++void eos_msdc_probe_readonly(void);
++void
++eos_msdc_probe_readonly(void)
++{
++	lck_mtx_lock(&eos_msdc_lock);
++	if (em.probed) {
++		lck_mtx_unlock(&eos_msdc_lock);
++		return;
++	}
++	em.probed = true;
++
++	if (msdc_ensure_host_ready(false) != 0) {
++		lck_mtx_unlock(&eos_msdc_lock);
++		return;
++	}
++
++	/* 1. LBA 0: Protective MBR */
++	if (msdc_pio_read_blocks(0, 1, emmc_bounce) != 0) {
++		printf("EOS MSDC: LBA0 MBR read failed\n");
++		lck_mtx_unlock(&eos_msdc_lock);
++		return;
++	}
++	uint8_t sig0 = emmc_bounce[510], sig1 = emmc_bounce[511];
++	uint8_t ptype = emmc_bounce[446 + 4];
++	printf("EOS MSDC: LBA0 MBR sig=%02x %02x type=0x%02x (%s)\n",
++	    sig0, sig1, ptype, (sig0 == 0x55u && sig1 == 0xaau && ptype == 0xeeu) ? "PROTECTIVE-GPT OK" : "UNEXPECTED");
++
++	/* 2. LBA 1: Primary GPT Header */
++	if (msdc_pio_read_blocks(1, 1, emmc_bounce) != 0) {
++		printf("EOS MSDC: LBA1 GPT header read failed\n");
++		lck_mtx_unlock(&eos_msdc_lock);
++		return;
++	}
++	if (memcmp(emmc_bounce, "EFI PART", 8) != 0) {
++		printf("EOS MSDC: LBA1 has no 'EFI PART' signature\n");
++		lck_mtx_unlock(&eos_msdc_lock);
++		return;
++	}
++
++	uint64_t backup_lba = 0, entry_lba = 0;
++	uint32_t hcrc = 0, ecrc = 0, nent = 0, esz = 0;
++	memcpy(&hcrc, emmc_bounce + 16, 4);
++	memcpy(&backup_lba, emmc_bounce + 32, 8);
++	memcpy(&entry_lba, emmc_bounce + 72, 8);
++	memcpy(&nent, emmc_bounce + 80, 4);
++	memcpy(&esz, emmc_bounce + 84, 4);
++	memcpy(&ecrc, emmc_bounce + 88, 4);
++
++	uint64_t total_mib = (backup_lba + 1ull) >> 11; /* (sectors * 512) / 1 MiB */
++	printf("EOS MSDC: LBA1 GPT 'EFI PART' backup_lba=0x%llx total=%llu MiB entries=%u*%u@LBA%llu hcrc=0x%08x ecrc=0x%08x\n",
++	    backup_lba, total_mib, nent, esz, entry_lba, hcrc, ecrc);
++
++	/* 3. LBA 2..33: GPT Partition Entries summary */
++	if (esz != 128u || nent == 0) {
++		lck_mtx_unlock(&eos_msdc_lock);
++		return;
++	}
++	uint32_t max_ent = MIN(nent, EMMC_BOUNCE_SIZE / esz);
++	uint32_t ent_blks = (max_ent * esz + EMMC_BLOCK - 1u) / EMMC_BLOCK;
++	if (msdc_pio_read_blocks(entry_lba, ent_blks, emmc_bounce) != 0) {
++		printf("EOS MSDC: GPT entries read failed at LBA %llu\n", entry_lba);
++		lck_mtx_unlock(&eos_msdc_lock);
++		return;
++	}
++
++	uint32_t active_parts = 0;
++	for (uint32_t i = 0; i < max_ent; i++) {
++		const uint8_t *e = emmc_bounce + i * esz;
++		uint64_t first = 0, last = 0;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (first == 0 || last < first) {
++			continue;
++		}
++		active_parts++;
++		char pname[37];
++		eos_decode_gpt_name(e, pname);
++		if (eos_is_key_gpt_part(pname)) {
++			uint64_t blks = last - first + 1ull;
++			printf("EOS MSDC:   part[%2u] %-12s LBA 0x%08llx..0x%08llx (%llu MiB)\n",
++			    i, pname, first, last, (blks * EMMC_BLOCK) >> 20);
++		}
++	}
++	printf("EOS MSDC: GPT probe complete (%u active partitions, mode=READ-ONLY)\n", active_parts);
++	lck_mtx_unlock(&eos_msdc_lock);
++}
++
++static int
++msdc_find_partition(const char *want)
++{
++	int err = msdc_pio_read_blocks(1, 1, emmc_bounce);
++	if (err != 0) {
++		return err;
++	}
++	if (memcmp(emmc_bounce, "EFI PART", 8) != 0) {
++		printf("EOS MSDC: user area has no GPT header\n");
++		return ENXIO;
++	}
++
++	uint64_t entry_lba = 0;
++	uint32_t nent = 0, esz = 0;
++	memcpy(&em.gpt_hcrc, emmc_bounce + 16, 4);
++	memcpy(&em.gpt_alt, emmc_bounce + 32, 8);
++	memcpy(&entry_lba, emmc_bounce + 72, 8);
++	memcpy(&nent, emmc_bounce + 80, 4);
++	memcpy(&esz, emmc_bounce + 84, 4);
++	memcpy(&em.gpt_ecrc, emmc_bounce + 88, 4);
++
++	if (esz != 128u || nent == 0 || nent * esz > EMMC_BOUNCE_SIZE) {
++		printf("EOS MSDC: unsupported GPT entries %u x %u\n", nent, esz);
++		return ENXIO;
++	}
++
++	uint32_t ent_blks = (nent * esz + EMMC_BLOCK - 1u) / EMMC_BLOCK;
++	err = msdc_pio_read_blocks(entry_lba, ent_blks, emmc_bounce);
++	if (err != 0) {
++		return err;
++	}
++
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = emmc_bounce + i * esz;
++		char pname[37];
++		eos_decode_gpt_name(e, pname);
++		if (strcmp(pname, want) != 0) {
++			continue;
++		}
++		uint64_t first = 0, last = 0;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (first < EMMC_GPT_FENCE_LBA || last < first) {
++			return ENXIO;
++		}
++		em.first_block = first;
++		em.nblocks = last - first + 1ull;
++		if (em.gpt_alt && msdc_pio_read_blocks(em.gpt_alt, 1, emmc_bounce) == 0 &&
++		    memcmp(emmc_bounce, "EFI PART", 8) == 0) {
++			memcpy(&em.gpt_bhcrc, emmc_bounce + 16, 4);
++		}
++		printf("EOS MSDC: GPT '%s' LBA 0x%llx+0x%llx (%llu MiB) hcrc=%#x ecrc=%#x backup@%#llx bhcrc=%#x\n",
++		    want, em.first_block, em.nblocks, (em.nblocks * EMMC_BLOCK) >> 20,
++		    em.gpt_hcrc, em.gpt_ecrc, em.gpt_alt, em.gpt_bhcrc);
++		return 0;
++	}
++
++	printf("EOS MSDC: no GPT partition named \"%s\"\n", want);
++	return ENOENT;
++}
++
++static int
++msdc_lookup_part_ro(const char *want, unsigned *slot_out)
++{
++	for (unsigned i = 0; i < emmc_part_cached; i++) {
++		if (strcmp(emmc_part_cache[i].name, want) == 0) {
++			*slot_out = i;
++			return 0;
++		}
++	}
++	if (emmc_part_cached >= sizeof(emmc_part_cache) / sizeof(emmc_part_cache[0]) ||
++	    strlen(want) > 36u) {
++		return ENOSPC;
++	}
++	if (msdc_pio_read_blocks(1, 1, emmc_bounce) != 0 ||
++	    memcmp(emmc_bounce, "EFI PART", 8) != 0) {
++		return ENXIO;
++	}
++	uint64_t entry_lba = 0;
++	uint32_t nent = 0, esz = 0;
++	memcpy(&entry_lba, emmc_bounce + 72, 8);
++	memcpy(&nent, emmc_bounce + 80, 4);
++	memcpy(&esz, emmc_bounce + 84, 4);
++	if (esz != 128u || nent == 0 || nent * esz > EMMC_BOUNCE_SIZE ||
++	    msdc_pio_read_blocks(entry_lba, (nent * esz + EMMC_BLOCK - 1u) / EMMC_BLOCK, emmc_bounce) != 0) {
++		return ENXIO;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = emmc_bounce + i * esz;
++		char pname[37];
++		eos_decode_gpt_name(e, pname);
++		uint64_t first = 0, last = 0;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (strcmp(pname, want) != 0 || first == 0 || last < first) {
++			continue;
++		}
++		unsigned k = emmc_part_cached++;
++		strlcpy(emmc_part_cache[k].name, want, sizeof(emmc_part_cache[k].name));
++		emmc_part_cache[k].first = first;
++		emmc_part_cache[k].nblocks = last - first + 1ull;
++		*slot_out = k;
++		return 0;
++	}
++	return ENOENT;
++}
++
++int eos_msdc_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
++int
++eos_msdc_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
++{
++	unsigned slot = 0;
++	int err;
++
++	lck_mtx_lock(&eos_msdc_lock);
++	err = msdc_ensure_host_ready(true);
++	if (!err) {
++		err = msdc_lookup_part_ro(want, &slot);
++	}
++	uint64_t part_bytes = err ? 0 : emmc_part_cache[slot].nblocks * EMMC_BLOCK;
++	if (!err && (off > part_bytes || len > part_bytes - off)) {
++		err = EINVAL;
++	}
++	uint8_t *out = (uint8_t *)dst;
++	for (uint64_t done = 0; !err && done < len;) {
++		uint64_t pos = off + done;
++		uint32_t skip = (uint32_t)(pos % EMMC_BLOCK);
++		uint32_t want_b = (uint32_t)MIN(len - done, (uint64_t)(EMMC_BOUNCE_SIZE - skip));
++		uint32_t blks = (skip + want_b + EMMC_BLOCK - 1u) / EMMC_BLOCK;
++		err = msdc_pio_read_blocks(emmc_part_cache[slot].first + pos / EMMC_BLOCK, blks, emmc_bounce);
++		if (!err) {
++			memcpy(out + done, emmc_bounce + skip, want_b);
++			done += want_b;
++		}
++	}
++	lck_mtx_unlock(&eos_msdc_lock);
++	return err;
++}
++
++static int
++eos_msdc_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (!em.root_ready) {
++		return ENXIO;
++	}
++	return ((flags & FWRITE) && !em.writable) ? EROFS : 0;
++}
++
++static int
++eos_msdc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++eos_msdc_strategy(buf_t bp)
++{
++	int err = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * em.secsize;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes = em.nblocks * EMMC_BLOCK;
++	bool is_read = (buf_flags(bp) & B_READ) != 0;
++
++	buf_setresid(bp, count);
++	if (!is_read && !em.writable) {
++		err = EROFS;
++		goto done;
++	}
++	if (off > part_bytes || count > part_bytes - off) {
++		err = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		err = EIO;
++		goto done;
++	}
++
++	lck_mtx_lock(&eos_msdc_lock);
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint64_t rel_lba = pos / EMMC_BLOCK;
++		uint32_t skip = (uint32_t)(pos % EMMC_BLOCK);
++		uint32_t want = MIN(count - done, EMMC_BOUNCE_SIZE - skip);
++		uint32_t blks = (skip + want + EMMC_BLOCK - 1u) / EMMC_BLOCK;
++
++		if (is_read) {
++			err = msdc_pio_read_blocks(em.first_block + rel_lba, blks, emmc_bounce);
++			if (!err) {
++				memcpy((uint8_t *)vaddr + done, emmc_bounce + skip, want);
++			}
++		} else {
++			if (skip != 0 || (want % EMMC_BLOCK) != 0) {
++				err = msdc_pio_read_blocks(em.first_block + rel_lba, blks, emmc_bounce);
++			}
++			if (!err) {
++				memcpy(emmc_bounce + skip, (const uint8_t *)vaddr + done, want);
++				err = msdc_pio_write_blocks(em.first_block + rel_lba, blks, emmc_bounce);
++			}
++		}
++		if (err) {
++			break;
++		}
++		done += want;
++		buf_setresid(bp, count - done);
++	}
++	lck_mtx_unlock(&eos_msdc_lock);
++	buf_unmap(bp);
++
++done:
++	if (err) {
++		buf_seterror(bp, err);
++	}
++	buf_biodone(bp);
++}
++
++static int
++eos_msdc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, int is_char)
++{
++	uint32_t *f = (uint32_t *)(void *)data;
++	uint64_t *o = (uint64_t *)(void *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*f = em.secsize;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		if (is_char) {
++			return ENODEV;
++		}
++		if (*f < DEV_BSIZE || *f > EMMC_MAX_LOGICAL_BLOCK || (*f & (*f - 1u)) != 0) {
++			return EINVAL;
++		}
++		em.secsize = *f;
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = EMMC_BLOCK;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = (em.nblocks * EMMC_BLOCK) / em.secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = em.writable ? 1u : 0u;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE:
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = EMMC_BOUNCE_SIZE / em.secsize;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = em.writable ? (EMMC_BOUNCE_SIZE / em.secsize) : 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++eos_msdc_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return eos_msdc_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++eos_msdc_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return eos_msdc_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++eos_msdc_psize(__unused dev_t dev)
++{
++	return em.root_ready ? (int)MIN((em.nblocks * EMMC_BLOCK) / em.secsize, (uint64_t)INT_MAX) : -1;
++}
++
++static int
++eos_msdc_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(eos_msdc_strategy, NULL, dev, B_READ, minphys, uio, (int)em.secsize);
++}
++
++static int
++eos_msdc_write(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	if (!em.writable) {
++		return EROFS;
++	}
++	return physio(eos_msdc_strategy, NULL, dev, B_WRITE, minphys, uio, (int)em.secsize);
++}
++
++static const struct bdevsw eos_msdc_bdevsw = {
++	.d_open     = eos_msdc_open,
++	.d_close    = eos_msdc_close,
++	.d_strategy = eos_msdc_strategy,
++	.d_ioctl    = eos_msdc_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = eos_msdc_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw eos_msdc_cdevsw = {
++	.d_open       = eos_msdc_open,
++	.d_close      = eos_msdc_close,
++	.d_read       = eos_msdc_read,
++	.d_write      = eos_msdc_write,
++	.d_ioctl      = eos_msdc_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static void
++eos_gpt_watch(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t start_t = mach_absolute_time();
++	for (;;) {
++		uint64_t deadline;
++		clock_interval_to_deadline(10, NSEC_PER_SEC, &deadline);
++		(void)assert_wait_deadline(&eos_gpt_chan, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
++
++		uint32_t h = 0, e = 0, bh = 0;
++		bool ok;
++		lck_mtx_lock(&eos_msdc_lock);
++		ok = msdc_pio_read_blocks(1, 1, emmc_bounce) == 0 &&
++		    memcmp(emmc_bounce, "EFI PART", 8) == 0;
++		if (ok) {
++			memcpy(&h, emmc_bounce + 16, 4);
++			memcpy(&e, emmc_bounce + 88, 4);
++		}
++		if (ok && em.gpt_bhcrc && msdc_pio_read_blocks(em.gpt_alt, 1, emmc_bounce) == 0 &&
++		    memcmp(emmc_bounce, "EFI PART", 8) == 0) {
++			memcpy(&bh, emmc_bounce + 16, 4);
++		}
++		lck_mtx_unlock(&eos_msdc_lock);
++
++		if (!ok || h != em.gpt_hcrc || e != em.gpt_ecrc ||
++		    (em.gpt_bhcrc && bh != em.gpt_bhcrc)) {
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time() - start_t, &ns);
++			panic("EOS MSDC: GPT CHANGED after %llu s: primary %s hcrc %#x/%#x ecrc %#x/%#x backup %#x/%#x",
++			    ns / NSEC_PER_SEC, ok ? "present" : "MISSING",
++			    h, em.gpt_hcrc, e, em.gpt_ecrc, bh, em.gpt_bhcrc);
++		}
++	}
++}
++
++static int
++eos_msdc_init_root(void)
++{
++	char want[64] = "userdata";
++	if (!PE_parse_boot_argn("emmcroot", want, sizeof(want))) {
++		(void)PE_parse_boot_argn("ufsroot", want, sizeof(want));
++	}
++	uint32_t rw = 0;
++	(void)PE_parse_boot_argn("emmcrw", &rw, sizeof(rw));
++
++	lck_mtx_lock(&eos_msdc_lock);
++	int err = msdc_ensure_host_ready(false);
++	if (!err) {
++		err = msdc_find_partition(want);
++	}
++	lck_mtx_unlock(&eos_msdc_lock);
++	if (err != 0) {
++		return err;
++	}
++
++	em.bmajor = bdevsw_add(-1, &eos_msdc_bdevsw);
++	if (em.bmajor < 0) {
++		return ENXIO;
++	}
++	em.cmajor = cdevsw_add_with_bdev(-1, &eos_msdc_cdevsw, em.bmajor);
++	if (em.cmajor < 0) {
++		return ENXIO;
++	}
++	em.bdev = makedev(em.bmajor, 0);
++	(void)devfs_make_node(em.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
++	(void)devfs_make_node(makedev(em.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
++	(void)devfs_make_node(em.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0");
++	(void)devfs_make_node(makedev(em.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0");
++
++	em.writable = (rw == 1u);
++	em.root_ready = true;
++	printf("EOS MSDC: \"%s\" ready on emmcroot0/ufsroot0: LBA 0x%llx, %llu MiB, %s (PIO)\n",
++	    want, em.first_block, (em.nblocks * EMMC_BLOCK) >> 20,
++	    em.writable ? "read-write (emmcrw=1)" : "read-only");
++
++	sweet_sample_start();
++	thread_t gpt_thread;
++	if (kernel_thread_start(eos_gpt_watch, NULL, &gpt_thread) == KERN_SUCCESS) {
++		thread_deallocate(gpt_thread);
++	}
++	return 0;
++}
++
++int eos_msdc_rootdev(dev_t *dev);
++int
++eos_msdc_rootdev(dev_t *dev)
++{
++	if (!em.root_ready) {
++		int err = eos_msdc_init_root();
++		if (err != 0) {
++			return err;
++		}
++	}
++	*dev = em.bdev;
++	return 0;
++}
++
++#else
++typedef int eos_msdc_unused_tu_t;
++#endif /* ARM64_BOARD_CONFIG_SWEET && EOS */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 5a74c93..5951198 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -40,6 +40,7 @@
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
+ 
++#if !defined(EOS)
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -840,6 +841,7 @@ sweet_ufs_init(void)
+ #endif
+ 	return 0;
+ }
++#endif /* !EOS */
+ 
+ /*
+  * Persistent console log ("sweetlog"). Filming the phone screen is the only
+@@ -855,13 +857,16 @@ sweet_ufs_init(void)
+  * tools/sweet-log-pull.sh. Disabled with boot-arg sweetlog=0.
+  */
+ #define SWEET_LOG_SIZE          (4u << 20)
+-#define SWEET_LOG_BLOCKS        (1 + SWEET_LOG_SIZE / UFS_BLOCK)
+-#define SWEET_LOG_SECS          10u
+ 
+ static char sweet_log_ring[SWEET_LOG_SIZE];
+ static uint64_t _Atomic sweet_log_total;
++
++#if !defined(EOS)
++#define SWEET_LOG_BLOCKS        (1 + SWEET_LOG_SIZE / UFS_BLOCK)
++#define SWEET_LOG_SECS          10u
+ static int sweet_log_chan;
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
++#endif
+ 
+ /* Called for all console output, any context: never blocks. */
+ void sweet_log_append(const char *c, int size);
+@@ -908,6 +913,7 @@ sweet_log_position(void)
+ 	return os_atomic_load(&sweet_log_total, relaxed);
+ }
+ 
++#if !defined(EOS)
+ struct sweet_log_header {
+ 	char magic[8];
+ 	uint32_t version, size;
+@@ -998,4 +1004,22 @@ sweet_ufs_rootdev(dev_t *dev)
+ 	*dev = su.bdev;
+ 	return 0;
+ }
++#else /* EOS */
++extern int eos_msdc_rootdev(dev_t *dev);
++extern int eos_msdc_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
++
++int sweet_ufs_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
++int
++sweet_ufs_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
++{
++	return eos_msdc_read_part(want, off, dst, len);
++}
++
++int sweet_ufs_rootdev(dev_t *dev);
++int
++sweet_ufs_rootdev(dev_t *dev)
++{
++	return eos_msdc_rootdev(dev);
++}
++#endif /* !EOS */
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index e6c74aa..3f48611 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -767,15 +767,32 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	}
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(EOS)
+ //
+-//	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
++//	EOS: optional read-only MT6768 MSDC0 eMMC probe (boot-arg emmcprobe=1),
++//	safe alongside rd=md0 RAMDisk root and non-blocking on QEMU.
+ //
+-	if (strcmp(rdBootVar, "ufsroot0") == 0) {
++	{
++		extern void eos_msdc_probe_readonly(void);
++		uint32_t emmcprobe = 0;
++		if (PE_parse_boot_argn("emmcprobe", &emmcprobe, sizeof(emmcprobe)) && emmcprobe == 1) {
++			eos_msdc_probe_readonly();
++		}
++	}
++#endif
++//
++//	SWEET / EOS: root on a GPT partition of internal storage (UFS or MTK MSDC0 eMMC)
++//
++	if (strcmp(rdBootVar, "ufsroot0") == 0
++#if defined(EOS)
++	    || strcmp(rdBootVar, "emmcroot0") == 0
++#endif
++	    ) {
+ 		extern int sweet_ufs_rootdev(dev_t *dev);
+ 		OSSafeReleaseNULL(matching);
+ 		int ufs_error = sweet_ufs_rootdev(root);
+ 		if (ufs_error) {
+-			panic("IOFindBSDRoot: SWEET UFS root %s unavailable: %d", rdBootVar, ufs_error);
++			panic("IOFindBSDRoot: SWEET/EOS storage root %s unavailable: %d", rdBootVar, ufs_error);
+ 		}
+ 		strlcpy(rootName, rdBootVar, rootNameSize);
+ 		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
