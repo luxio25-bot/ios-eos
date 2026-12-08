@@ -5,7 +5,11 @@
 # 64 GB eMMC userdata partition (rd=emmcroot0).
 #
 # Usage:
-#   sudo bash tools/mkiosroot-eos.sh OS.dmg SYSTEMOS.dmg APPOS.dmg OUT.img [SIZE]
+#   sudo bash tools/mkiosroot-eos.sh [--force] OS.dmg SYSTEMOS.dmg APPOS.dmg OUT.img [SIZE]
+#
+# Options:
+#   -f, --force   Clean up any stale mounts under ~/ios-eos/work/rootfs/mnt/run.*
+#                 and overwrite existing OUT.img / OUT.simg / OUT.simg.sha256.
 #
 # Defaults:
 #   SIZE = 16G
@@ -18,8 +22,14 @@ set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+force=0
+if [[ "${1:-}" == "--force" || "${1:-}" == "-f" ]]; then
+	force=1
+	shift
+fi
+
 if [[ $# -lt 4 || $# -gt 5 ]]; then
-	sed -n '2,14p' "$0" >&2
+	sed -n '2,18p' "$0" >&2
 	exit 2
 fi
 
@@ -28,7 +38,7 @@ if [[ $EUID -ne 0 ]]; then
 	exit 1
 fi
 
-for cmd in apfs-fuse mkfs.hfsplus fsck.hfsplus img2simg rsync python3 sha256sum mountpoint df getent; do
+for cmd in apfs-fuse mkfs.hfsplus fsck.hfsplus img2simg cp losetup python3 sha256sum mountpoint df getent; do
 	command -v "$cmd" >/dev/null 2>&1 || {
 		echo "error: missing required tool '$cmd' in PATH" >&2
 		exit 1
@@ -52,10 +62,6 @@ for dmg in "$os" "$sysos" "$appos"; do
 	[[ -f "$dmg" ]] || { echo "error: input DMG not found: $dmg" >&2; exit 1; }
 done
 
-for target in "$out" "$simg"; do
-	[[ ! -e "$target" ]] || { echo "error: refusing to overwrite existing $target" >&2; exit 1; }
-done
-
 # Resolve invoking non-root user's home so work/mount dirs live on NVMe, never /tmp or /root.
 INVOKING_USER="${SUDO_USER:-$(id -un)}"
 INVOKING_HOME="$(getent passwd "$INVOKING_USER" | cut -d: -f6)"
@@ -67,6 +73,55 @@ fi
 MNT_BASE="${EOS_MNT_BASE:-$INVOKING_HOME/ios-eos/work/rootfs/mnt}"
 OUT_DIR="$(dirname "$out")"
 mkdir -p "$MNT_BASE" "$OUT_DIR"
+
+unmount_retry() {
+	local m="$1"
+	if ! mountpoint -q "$m"; then
+		return 0
+	fi
+	for _ in 1 2 3 4 5; do
+		umount "$m" 2>/dev/null && return 0
+		sleep 1
+	done
+	return 1
+}
+
+if [[ $force -eq 1 ]]; then
+	sync
+	shopt -s nullglob
+	for stale in "$MNT_BASE"/run.*; do
+		[[ -d "$stale" ]] || continue
+		echo "[--force] Cleaning stale mount directory $stale..."
+		stale_busy=0
+		for sub in root appos sysos os; do
+			if ! unmount_retry "$stale/$sub"; then
+				echo "error: could not unmount busy $stale/$sub; aborting" >&2
+				stale_busy=1
+			fi
+		done
+		[[ $stale_busy -eq 0 ]] || exit 1
+		rm -f "$stale"/*.dmg
+		rmdir "$stale"/* "$stale" 2>/dev/null || true
+	done
+	shopt -u nullglob
+
+	if [[ -f "$out" ]]; then
+		while IFS=: read -r loopdev _; do
+			[[ -n "$loopdev" ]] || continue
+			umount "$loopdev" 2>/dev/null || true
+			losetup -d "$loopdev" 2>/dev/null || true
+		done < <(losetup -j "$out" || true)
+	fi
+
+	rm -f "$out" "$simg" "$sha_file"
+fi
+
+for target in "$out" "$simg"; do
+	[[ ! -e "$target" ]] || {
+		echo "error: refusing to overwrite existing $target (pass --force to replace)" >&2
+		exit 1
+	}
+done
 
 # Strictly forbid tmpfs (/tmp) for both mount scratch and output images.
 for check_dir in "$MNT_BASE" "$OUT_DIR"; do
@@ -94,13 +149,12 @@ fi
 mounts=()
 cleanup() {
 	set +e
+	# Ignore SIGPIPE so cleanup finishes unmounting even if a downstream `| tee` exited on Ctrl+C.
+	trap '' INT TERM PIPE
 	sync
 	local busy=0
 	for m in "${mounts[@]}"; do
-		if mountpoint -q "$m"; then
-			umount "$m" 2>/dev/null || { sleep 1; umount "$m" 2>/dev/null; } || true
-		fi
-		if mountpoint -q "$m"; then
+		if ! unmount_retry "$m"; then
 			echo "warning: still mounted: $m (left in place)" >&2
 			busy=1
 		fi
@@ -147,17 +201,33 @@ mount -t hfsplus -o loop,force "$out" "$work/root"
 # Prepend HFS+ root so cleanup() always unmounts it before the FUSE sources.
 mounts=("$work/root" "${mounts[@]}")
 
+# Use GNU `cp -dR --preserve=mode,ownership,timestamps,links` instead of `rsync -aH`:
+# - On modern Debian (rsync 3.5+ / glibc fchmodat2), `rsync -a` calls lchmod() on
+#   APFS symlinks (mode 0755 != 0777), failing with EOPNOTSUPP (95) and exit code 23.
+# - Unlike `cp -a` (--preserve=all), omitting `xattr` avoids copying apfs-fuse's raw
+#   `com.apple.decmpfs` / `com.apple.ResourceFork` xattrs onto already-decompressed files.
+# - Any real I/O, FUSE, or ENOSPC error immediately exits non-zero under `set -e`.
 copy_tree() {
 	local src="$1" dst="$2"
-	echo "  rsync ${src#"$work/"} -> ${dst#"$work/root"}/"
+	echo "  cp -dR ${src#"$work/"} -> ${dst#"$work/root"}/"
 	mkdir -p "$dst"
-	rsync -aH --numeric-ids "$src/" "$dst/"
+	cp -dR --preserve=mode,ownership,timestamps,links "$src/." "$dst/"
 }
 
 echo "[3/7] Populating OS root and SystemOS / AppOS cryptexes..."
 copy_tree "$work/os/root" "$work/root"
 copy_tree "$work/sysos/root" "$work/root/private/preboot/Cryptexes/OS"
 copy_tree "$work/appos/root" "$work/root/private/preboot/Cryptexes/App"
+
+# Post-copy integrity verification (ensures files, symlinks, and dyld cache landed intact).
+[[ -x "$work/root/sbin/launchd" && -L "$work/root/etc" && -L "$work/root/var" ]] || {
+	echo "error: OS root copy incomplete (/sbin/launchd or top-level symlinks missing)" >&2
+	exit 1
+}
+[[ -f "$work/root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64" ]] || {
+	echo "error: SystemOS dyld_shared_cache_arm64 missing after copy" >&2
+	exit 1
+}
 
 echo "[4/7] Hard-linking dyld_shared_cache and cryptex runtime files for ignition_level=1..."
 dsc="private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"
