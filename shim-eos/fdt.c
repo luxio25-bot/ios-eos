@@ -1,0 +1,243 @@
+/*
+ * Read-only Flattened Device Tree scanner for MediaTek Little Kernel (MT6768).
+ * Parses:
+ *   - /chosen: atag,videolfb-fb_base_{l,h}, atag,videolfb-vramSize,
+ *              atag,videolfb-fps, atag,videolfb-lcmname, linux,initrd-{start,end}
+ *   - /memory (or /memory@*): reg = <addr_hi addr_lo size_hi size_lo>...
+ *   - /reserved-memory/<child>: reg = <addr_hi addr_lo size_hi size_lo>, no-map, reusable
+ * Big-endian 32-bit FDT tokens; strictly aligned reads for MMU-off execution.
+ */
+#include "fdt.h"
+
+#define FDT_MAGIC	0xd00dfeedU
+#define FDT_BEGIN_NODE	1U
+#define FDT_END_NODE	2U
+#define FDT_PROP	3U
+#define FDT_NOP		4U
+#define FDT_END		9U
+
+static uint32_t be32(uintptr_t a)
+{
+	return __builtin_bswap32(*(volatile const uint32_t *)a);
+}
+
+static uint64_t be64(uintptr_t a)
+{
+	return ((uint64_t)be32(a) << 32) | be32(a + 4);
+}
+
+static int streq(const char *a, const char *b)
+{
+	while (*a && *a == *b)
+		a++, b++;
+	return *a == *b;
+}
+
+static int starts_with(const char *s, const char *prefix)
+{
+	while (*prefix) {
+		if (*s++ != *prefix++)
+			return 0;
+	}
+	return 1;
+}
+
+static void copy_str(char *dst, const char *src, unsigned max_len)
+{
+	unsigned i = 0;
+	for (; i + 1 < max_len && src[i]; i++)
+		dst[i] = src[i];
+	dst[i] = 0;
+}
+
+/* Shorten "mblock-15-framebuffer" -> "mb15-framebuffer" so 15 chars show the tag */
+static void format_rsv_name(char *dst, const char *src, unsigned max_len)
+{
+	if (starts_with(src, "mblock-")) {
+		dst[0] = 'm';
+		dst[1] = 'b';
+		copy_str(dst + 2, src + 7, max_len - 2);
+	} else if (starts_with(src, "reserve-memory-")) {
+		copy_str(dst, src + 15, max_len);
+	} else {
+		copy_str(dst, src, max_len);
+	}
+}
+
+static uintptr_t align4(uintptr_t a)
+{
+	return (a + 3UL) & ~3UL;
+}
+
+static uintptr_t skip_str(uintptr_t p)
+{
+	while (*(volatile const char *)p)
+		p++;
+	return p + 1;
+}
+
+static uint64_t read_num(uintptr_t val, uint32_t len)
+{
+	if (len == 4)
+		return be32(val);
+	if (len >= 8)
+		return be64(val);
+	return 0;
+}
+
+void fdt_scan_eos(uintptr_t fdt, struct eos_fdt_info *info)
+{
+	/* zero info without libc memset */
+	for (unsigned i = 0; i < sizeof(*info); i++)
+		((volatile uint8_t *)info)[i] = 0;
+
+	if (!fdt || (fdt & 3UL) || be32(fdt) != FDT_MAGIC)
+		return;
+
+	uint32_t totalsize = be32(fdt + 4);
+	uint32_t off_struct = be32(fdt + 8);
+	uint32_t off_strings = be32(fdt + 12);
+	if (totalsize < 64 || totalsize > (16U << 20) || off_struct >= totalsize || off_strings >= totalsize)
+		return;
+
+	info->valid = 1;
+	info->total_size = totalsize;
+
+	/* Also record FDT header mem_rsvmap entries if non-zero */
+	uint32_t off_rsvmap = be32(fdt + 16);
+	if (off_rsvmap + 16 <= totalsize && !(off_rsvmap & 3U)) {
+		for (uintptr_t r = fdt + off_rsvmap; r + 16 <= fdt + totalsize; r += 16) {
+			uint64_t addr = be64(r), sz = be64(r + 8);
+			if (!addr && !sz)
+				break;
+			if (info->n_rsv < MAX_RSV_RANGES) {
+				struct rsv_range *e = &info->rsv[info->n_rsv++];
+				copy_str(e->name, "fdt-rsvmap", sizeof(e->name));
+				e->base = addr;
+				e->size = sz;
+				e->no_map = 1;
+			}
+		}
+	}
+
+	uintptr_t p = fdt + off_struct;
+	uintptr_t end = fdt + totalsize;
+	uintptr_t strings = fdt + off_strings;
+
+	int depth = 0;
+	int in_chosen = 0, in_memory = 0, in_rsv_parent = 0, in_rsv_child = 0;
+	uint32_t root_ac = 2, root_sc = 2;
+	uint32_t rsv_ac = 2, rsv_sc = 2;
+	uint32_t fb_lo = 0, fb_hi = 0;
+	int got_fb_lo = 0;
+	struct rsv_range cur_rsv;
+	int cur_rsv_has_reg = 0;
+
+	while (p + 4 <= end) {
+		uint32_t tok = be32(p);
+		p += 4;
+		if (tok == FDT_BEGIN_NODE) {
+			const char *name = (const char *)p;
+			depth++;
+			if (depth == 2) {
+				in_chosen = streq(name, "chosen") || starts_with(name, "chosen@");
+				in_memory = streq(name, "memory") || starts_with(name, "memory@");
+				in_rsv_parent = streq(name, "reserved-memory");
+			} else if (depth == 3 && in_rsv_parent) {
+				in_rsv_child = 1;
+				for (unsigned i = 0; i < sizeof(cur_rsv); i++)
+					((uint8_t *)&cur_rsv)[i] = 0;
+				format_rsv_name(cur_rsv.name, name, sizeof(cur_rsv.name));
+				cur_rsv_has_reg = 0;
+			}
+			p = align4(skip_str(p));
+		} else if (tok == FDT_END_NODE) {
+			if (depth == 3 && in_rsv_child) {
+				if (cur_rsv_has_reg && cur_rsv.size > 0 && info->n_rsv < MAX_RSV_RANGES)
+					info->rsv[info->n_rsv++] = cur_rsv;
+				in_rsv_child = 0;
+			} else if (depth == 2) {
+				in_chosen = 0;
+				in_memory = 0;
+				in_rsv_parent = 0;
+			}
+			depth--;
+			if (depth <= 0)
+				break;
+		} else if (tok == FDT_PROP) {
+			if (p + 8 > end)
+				break;
+			uint32_t len = be32(p), nameoff = be32(p + 4);
+			uintptr_t val = p + 8;
+			if (val + len > end)
+				break;
+			const char *pname = (const char *)(strings + nameoff);
+
+			if (depth == 1) {
+				if (streq(pname, "#address-cells") && len == 4)
+					root_ac = be32(val);
+				else if (streq(pname, "#size-cells") && len == 4)
+					root_sc = be32(val);
+			} else if (depth == 2 && in_chosen) {
+				if (streq(pname, "atag,videolfb-fb_base_l") && len == 4) {
+					fb_lo = be32(val);
+					got_fb_lo = 1;
+				} else if (streq(pname, "atag,videolfb-fb_base_h") && len == 4) {
+					fb_hi = be32(val);
+				} else if (streq(pname, "atag,videolfb-vramSize") && len == 4) {
+					info->fb_size = be32(val);
+				} else if (streq(pname, "atag,videolfb-fps") && len == 4) {
+					info->fb_fps = be32(val);
+				} else if (streq(pname, "atag,videolfb-islcm_inited") && len == 4) {
+					info->fb_inited = be32(val);
+				} else if (streq(pname, "atag,videolfb-lcmname") && len > 0) {
+					copy_str(info->lcm_name, (const char *)val,
+						 len < sizeof(info->lcm_name) ? len + 1 : sizeof(info->lcm_name));
+				} else if (streq(pname, "linux,initrd-start")) {
+					info->initrd_start = read_num(val, len);
+				} else if (streq(pname, "linux,initrd-end")) {
+					info->initrd_end = read_num(val, len);
+				}
+			} else if (depth == 2 && in_memory && streq(pname, "reg")) {
+				uint32_t stride = (root_ac + root_sc) * 4;
+				for (uint32_t off = 0; stride && off + stride <= len; off += stride) {
+					uint64_t b = root_ac == 2 ? be64(val + off) : be32(val + off);
+					uint64_t s = root_sc == 2 ? be64(val + off + root_ac * 4)
+								  : be32(val + off + root_ac * 4);
+					if (s > 0 && info->n_mem < MAX_MEM_RANGES) {
+						info->mem[info->n_mem].base = b;
+						info->mem[info->n_mem].size = s;
+						info->n_mem++;
+					}
+				}
+			} else if (depth == 2 && in_rsv_parent) {
+				if (streq(pname, "#address-cells") && len == 4)
+					rsv_ac = be32(val);
+				else if (streq(pname, "#size-cells") && len == 4)
+					rsv_sc = be32(val);
+			} else if (depth == 3 && in_rsv_child) {
+				if (streq(pname, "reg")) {
+					uint32_t stride = (rsv_ac + rsv_sc) * 4;
+					if (stride && len >= stride) {
+						cur_rsv.base = rsv_ac == 2 ? be64(val) : be32(val);
+						cur_rsv.size = rsv_sc == 2 ? be64(val + rsv_ac * 4)
+									   : be32(val + rsv_ac * 4);
+						cur_rsv_has_reg = 1;
+					}
+				} else if (streq(pname, "no-map")) {
+					cur_rsv.no_map = 1;
+				} else if (streq(pname, "reusable")) {
+					cur_rsv.reusable = 1;
+				}
+			}
+			p = align4(val + len);
+		} else if (tok == FDT_NOP) {
+			continue;
+		} else {
+			break;
+		}
+	}
+
+	if (got_fb_lo)
+		info->fb_base = ((uint64_t)fb_hi << 32) | fb_lo;
+}

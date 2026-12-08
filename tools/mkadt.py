@@ -27,10 +27,14 @@ MID_PHYS_BASE = int(os.environ.get("MIDBASE", "0x80000000"), 16)
 MID_MEM_SIZE = int(os.environ.get("MIDSIZE", "0x1c0000000"), 16)
 
 # eos (MediaTek MT6768, 4 GB DRAM 0x40000000..0x13fffffff):
-# Safe default bring-up window above low LK/ATF/TEE/modem carve-outs (refinable
-# via --phys-base / --mem-size once eos-diag-boot.img reports live mblock bounds).
-EOS_PHYS_BASE = 0xa0000000
-EOS_MEM_SIZE = 0x5c000000  # ~1.44 GiB below any top-of-DRAM framebuffer
+# Safe default bring-up window [0xc0000000 .. 0xfc000000) (960 MiB):
+# - Strictly above all low static alloc-ranges in base_0.dts/dtbo_0.dts
+#   (soter/scp <= 0x90000000, sspm <= 0xa0000000, consys/wifi <= 0xc0000000),
+#   LK kernel/shim (0x40080000), DTB (0x4bc80000), and fallback videolfb (0x7e605000).
+# - Leaves 64 MiB below 0x100000000 and the entire 0x100000000..0x140000000 upper GiB
+#   untouched for LK top-down mblock allocations (e.g. mblock-15-framebuffer).
+EOS_PHYS_BASE = 0xc0000000
+EOS_MEM_SIZE = 0x3c000000  # 960 MiB (959 MiB dram-size + 1 MiB /pram)
 EOS_GICD, EOS_GICD_SIZE = 0x0c000000, 0x40000
 EOS_GICR, EOS_GICR_SIZE = 0x0c040000, 0x200000
 EOS_FB, EOS_FB_SIZE = 0x7e605000, 0x017e8000

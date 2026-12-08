@@ -5,6 +5,10 @@ recovery/
 # third-party/Apple sources fetched for reading
 research/
 shim/out/
+shim-eos/out/
+shim-eos/*.img
+shim-eos/*.bin
+shim-eos/*.adt
 xnu/out/
 xnu/out-*/
 __pycache__/
