@@ -1,7 +1,7 @@
 /*
  * Read-only Flattened Device Tree scanner for MediaTek Little Kernel (MT6768).
  * Parses:
- *   - /chosen: atag,videolfb-fb_base_{l,h}, atag,videolfb-vramSize,
+ *   - /chosen: bootargs (lcm=...), atag,videolfb-fb_base_{l,h}, atag,videolfb-vramSize,
  *              atag,videolfb-fps, atag,videolfb-lcmname, linux,initrd-{start,end}
  *   - /memory (or /memory@*): reg = <addr_hi addr_lo size_hi size_lo>...
  *   - /reserved-memory/<child>: reg = <addr_hi addr_lo size_hi size_lo>, no-map, reusable
@@ -66,6 +66,45 @@ static void copy_str(char *dst, const char *src, unsigned max_len)
 	for (; i + 1 < max_len && src[i]; i++)
 		dst[i] = src[i];
 	dst[i] = 0;
+}
+
+static int is_space(char c)
+{
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/*
+ * Extract `lcm=<value>` (or fallback `androidboot.lcm=<value>`) from /chosen/bootargs
+ * on a strict whitespace token boundary so `islcm=...` never false-matches.
+ */
+static int extract_bootargs_lcm(uintptr_t val, uint32_t len, char *dst, unsigned max_len)
+{
+	const char *buf = (const char *)val;
+	uint32_t i = 0;
+	while (i < len && buf[i]) {
+		while (i < len && buf[i] && is_space(buf[i]))
+			i++;
+		uint32_t tok = i;
+		while (i < len && buf[i] && !is_space(buf[i]))
+			i++;
+		uint32_t tlen = i - tok;
+		uint32_t voff = 0;
+		if (tlen > 4 && starts_with(buf + tok, "lcm=")) {
+			voff = 4;
+		} else if (tlen > 16 && starts_with(buf + tok, "androidboot.lcm=")) {
+			voff = 16;
+		}
+		if (voff) {
+			uint32_t vlen = tlen - voff;
+			unsigned n = 0;
+			for (; n + 1 < max_len && n < vlen; n++)
+				dst[n] = buf[tok + voff + n];
+			dst[n] = 0;
+			if (voff == 4)
+				return 1;
+		}
+	}
+	return dst[0] != 0;
 }
 
 /* Shorten "mblock-15-framebuffer" -> "mb15-framebuffer" so 15 chars show the tag */
@@ -149,7 +188,7 @@ void fdt_scan_eos(uintptr_t fdt, struct eos_fdt_info *info)
 	uint32_t root_ac = 2, root_sc = 2;
 	uint32_t rsv_ac = 2, rsv_sc = 2;
 	uint32_t fb_lo = 0, fb_hi = 0;
-	int got_fb_lo = 0;
+	int got_fb_lo = 0, got_bootargs_lcm = 0;
 	struct rsv_range cur_rsv;
 	int cur_rsv_has_reg = 0;
 
@@ -220,7 +259,10 @@ void fdt_scan_eos(uintptr_t fdt, struct eos_fdt_info *info)
 					info->fb_fps = be32(val);
 				} else if (streq(pname, "atag,videolfb-islcm_inited") && len == 4) {
 					info->fb_inited = be32(val);
-				} else if (streq(pname, "atag,videolfb-lcmname") && len > 0) {
+				} else if (streq(pname, "bootargs") && len > 0) {
+					if (extract_bootargs_lcm(val, len, info->lcm_name, sizeof(info->lcm_name)))
+						got_bootargs_lcm = 1;
+				} else if (streq(pname, "atag,videolfb-lcmname") && len > 0 && !got_bootargs_lcm) {
 					copy_str(info->lcm_name, (const char *)val,
 						 len < sizeof(info->lcm_name) ? len + 1 : sizeof(info->lcm_name));
 				} else if (streq(pname, "linux,initrd-start")) {

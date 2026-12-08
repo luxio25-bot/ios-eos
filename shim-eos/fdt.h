@@ -24,7 +24,7 @@ struct eos_fdt_info {
 	uint32_t fb_size;
 	uint32_t fb_fps;
 	uint32_t fb_inited;
-	char lcm_name[48];
+	char lcm_name[64];
 	uint64_t initrd_start;
 	uint64_t initrd_end;
 	uint64_t toprgu_base;

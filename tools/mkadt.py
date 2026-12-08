@@ -39,6 +39,8 @@ EOS_GICD, EOS_GICD_SIZE = 0x0c000000, 0x40000
 EOS_GICR, EOS_GICR_SIZE = 0x0c040000, 0x200000
 EOS_FB, EOS_FB_SIZE = 0x7e605000, 0x017e8000
 EOS_MSDC, EOS_MSDC_SIZE = 0x11230000, 0x10000
+EOS_KP, EOS_KP_SIZE = 0x10010000, 0x1000
+EOS_PWRAP, EOS_PWRAP_SIZE = 0x1000d000, 0x1000
 EOS_TIMEBASE = 13000000
 EOS_VTIMER_INTID = 27
 EOS_ECID = 0x454f534d544b0001  # 'EOSMTK' + 1, synthetic
@@ -293,6 +295,11 @@ def build(seed=None, target='topaz', qemu=False, highmem=False, native=False,
             ('reg', u64(EOS_MSDC, EOS_MSDC_SIZE)),
             ('bus-width', u32(8)),
             ('rca', u32(1)),
+        ]))
+        storage_nodes.append(node('eos-keys', [
+            ph(),
+            ('compatible', cstr('mediatek,mt6768-keys')),
+            ('reg', u64(EOS_KP, EOS_KP_SIZE, EOS_PWRAP, EOS_PWRAP_SIZE)),
         ]))
     elif not is_eos and not is_qemu:
         storage_nodes.append(ufs)

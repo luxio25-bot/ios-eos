@@ -1,0 +1,361 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 0e2ec17..94df996 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -106,6 +106,7 @@ bsd/dev/random/randomdev.c		standard
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/eos_msdc.c			standard
++bsd/dev/eos_keys.c			standard
+ bsd/dev/redwood_sta.c		standard
+ bsd/dev/redwood_net.c		standard
+ bsd/dev/redwood_apple80211.c	standard
+diff --git a/bsd/dev/eos_keys.c b/bsd/dev/eos_keys.c
+new file mode 100644
+index 0000000..3fce89c
+--- /dev/null
++++ b/bsd/dev/eos_keys.c
+@@ -0,0 +1,325 @@
++/*
++ * EOS physical buttons driver for MediaTek MT6768 + MT6358 PMIC (Redmi 10 / 2022).
++ *
++ * Hardware topology verified from V14.0.8.0.TKUEUXM dtbo_0.dts (fragment@71)
++ * and Little Kernel (lk.img) Thumb-2 disassembly:
++ *   - Volume Down (KEY_VOLUMEDOWN, index 0): MediaTek Keypad kp@10010000,
++ *     16-bit read-only KP_MEM1 (+0x0004) bit 0, active-low (0 = pressed).
++ *     (mtk_detect_key @ VA 0x4c4052f6..0x4c405312).
++ *   - Power (PWRKEY_DEB) & Volume Up (HOMEKEY_DEB, kpd-hw-rstkey = 0x11):
++ *     MT6358 PMIC TOPSTATUS (PMIC byte addr 0x0028) read via AP PMIC Wrapper
++ *     pwrap@1000d000 WACS2 channel (WACS2_CMD +0xc20, WACS2_RDATA +0xc24,
++ *     WACS2_VLDCLR +0xc28; pwrap_wacs2 @ VA 0x4c416e98..0x4c417080):
++ *       * Power    = TOPSTATUS bit 1 (0x0002), active-low (0 = pressed)
++ *         (pmic_detect_powerkey @ VA 0x4c418068)
++ *       * Volume + = TOPSTATUS bit 3 (0x0008), active-low (0 = pressed)
++ *         (pmic_detect_homekey  @ VA 0x4c418090)
++ *
++ * Safety guarantees:
++ *   - Skips cleanly if /eos-keys is absent from ADT (e.g. QEMU --target qemu-eos)
++ *     or if boot-arg eoskeys=0 is passed.
++ *   - Strictly read-only: KP is only read; WACS2_CMD bit 31 (WRITE) is forced 0,
++ *     and every WACS2 poll is bounded to <= 250 us so the 20 ms thread can
++ *     never stall XNU even if PWRAP is unavailable.
++ *   - Injects Power -> 0, Vol+ -> 1, Vol- -> 2, and simultaneous Vol+ + Vol-
++ *     chord -> 3 (Home/Menu) into SweetHIDButtons via sweet_hid_key().
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET) && defined(EOS)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++#include <libkern/OSAtomic.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void sweet_hid_key(int key, int down);
++
++void eos_keys_init(void);
++
++/* kp@10010000 registers (16-bit) */
++#define KP_STA                  0x0000u
++#define KP_MEM1                 0x0004u
++#define KP_MEM2                 0x0008u
++#define KP_MEM1_VOLDOWN_BIT     (1u << 0)       /* active-low */
++
++/* pwrap@1000d000 registers (32-bit, MT6768 AP WACS2 channel) */
++#define PWRAP_WACS2_EN          0x009cu
++#define PWRAP_INIT_DONE2        0x00a0u
++#define PWRAP_WACS2_CMD         0x0c20u
++#define PWRAP_WACS2_RDATA       0x0c24u
++#define PWRAP_WACS2_VLDCLR      0x0c28u
++
++#define WACS_FSM_SHIFT          16u
++#define WACS_FSM_MASK           0x7u
++#define WACS_FSM_IDLE           0x0u
++#define WACS_FSM_WFVLDCLR       0x6u
++#define PWRAP_POLL_MAX_US       250u
++#define PWRAP_MAX_CONSEC_ERRS   25u
++
++/* MT6358 PMIC read-only debounced key status register */
++#define MT6358_TOPSTATUS        0x0028u
++#define MT6358_PWRKEY_DEB       (1u << 1)       /* active-low: 0 = Power pressed */
++#define MT6358_HOMEKEY_DEB      (1u << 3)       /* active-low: 0 = Vol+ pressed  */
++
++static struct {
++	vm_offset_t kp_regs;
++	vm_offset_t pwrap_regs;
++	uint64_t kp_pa;
++	uint64_t pwrap_pa;
++	bool started;
++	bool kp_ok;
++	bool pwrap_ok;
++} ek;
++
++static int eos_keys_sleep_chan;
++
++static inline void
++ek_mb(void)
++{
++	__builtin_arm_dsb(0xf);
++	OSMemoryBarrier();
++}
++
++static inline uint16_t
++kp_rd16(uint32_t off)
++{
++	ek_mb();
++	uint16_t v = *(volatile const uint16_t *)(ek.kp_regs + off);
++	ek_mb();
++	return v;
++}
++
++static inline uint32_t
++pwrap_rd32(uint32_t off)
++{
++	ek_mb();
++	uint32_t v = *(volatile const uint32_t *)(ek.pwrap_regs + off);
++	ek_mb();
++	return v;
++}
++
++static inline void
++pwrap_wr32(uint32_t off, uint32_t v)
++{
++	ek_mb();
++	*(volatile uint32_t *)(ek.pwrap_regs + off) = v;
++	ek_mb();
++}
++
++static inline uint32_t
++wacs_fsm(uint32_t rdata)
++{
++	return (rdata >> WACS_FSM_SHIFT) & WACS_FSM_MASK;
++}
++
++/*
++ * Read one 16-bit MT6358 PMIC register via PWRAP WACS2.
++ * Bit 31 of WACS2_CMD is hard-wired to 0 (read-only). Total wait <= 500 us.
++ */
++static bool
++eos_pwrap_read16(uint16_t pmic_addr, uint16_t *out)
++{
++	if (!ek.pwrap_regs) {
++		return false;
++	}
++	if ((pwrap_rd32(PWRAP_INIT_DONE2) & 1u) == 0 ||
++	    (pwrap_rd32(PWRAP_WACS2_EN) & 1u) == 0) {
++		return false;
++	}
++
++	uint32_t rdata = pwrap_rd32(PWRAP_WACS2_RDATA);
++	if (wacs_fsm(rdata) == WACS_FSM_WFVLDCLR) {
++		pwrap_wr32(PWRAP_WACS2_VLDCLR, 1u);
++	}
++
++	uint32_t us;
++	for (us = 0; us < PWRAP_POLL_MAX_US; us++) {
++		if (wacs_fsm(pwrap_rd32(PWRAP_WACS2_RDATA)) == WACS_FSM_IDLE) {
++			break;
++		}
++		delay(1);
++	}
++	if (us >= PWRAP_POLL_MAX_US) {
++		return false;
++	}
++
++	/* WRITE=0 (bit 31), ADR[15:1] in bits [30:16], WDATA=0 in bits [15:0]. */
++	uint32_t cmd = ((uint32_t)(pmic_addr >> 1) & 0x7fffu) << 16;
++	pwrap_wr32(PWRAP_WACS2_CMD, cmd);
++
++	for (us = 0; us < PWRAP_POLL_MAX_US; us++) {
++		rdata = pwrap_rd32(PWRAP_WACS2_RDATA);
++		if (wacs_fsm(rdata) == WACS_FSM_WFVLDCLR) {
++			*out = (uint16_t)(rdata & 0xffffu);
++			pwrap_wr32(PWRAP_WACS2_VLDCLR, 1u);
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++eos_kp_read_voldown(uint16_t *raw_mem1)
++{
++	if (!ek.kp_regs) {
++		return false;
++	}
++	uint16_t m1 = kp_rd16(KP_MEM1);
++	uint16_t m2 = kp_rd16(KP_MEM2);
++	*raw_mem1 = m1;
++	/* All-zero across 32 matrix bits indicates an unclocked peripheral. */
++	if (m1 == 0 && m2 == 0) {
++		return false;
++	}
++	return (m1 & KP_MEM1_VOLDOWN_BIT) == 0;
++}
++
++static void
++eos_keys_wait_20ms(void)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(20, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&eos_keys_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++eos_keys_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static const char *const key_names[4] = { "power", "vol+", "vol-", "home" };
++	int reported[4] = { 0, 0, 0, 0 };
++	bool chord_latch = false;
++	uint32_t pwrap_errs = 0;
++
++	for (;;) {
++		uint16_t kp_m1 = 0xffffu;
++		uint16_t top = 0xffffu;
++		int raw_pwr = 0, raw_vup = 0, raw_vdn = 0;
++
++		if (ek.kp_ok) {
++			raw_vdn = eos_kp_read_voldown(&kp_m1) ? 1 : 0;
++		}
++
++		if (ek.pwrap_ok) {
++			if (eos_pwrap_read16(MT6358_TOPSTATUS, &top)) {
++				pwrap_errs = 0;
++				raw_pwr = (top & MT6358_PWRKEY_DEB) ? 0 : 1;
++				raw_vup = (top & MT6358_HOMEKEY_DEB) ? 0 : 1;
++			} else if (++pwrap_errs >= PWRAP_MAX_CONSEC_ERRS) {
++				printf("EOS KEYS: pwrap WACS2 timeout (%u consecutive), disabling PMIC poll\n",
++				    pwrap_errs);
++				ek.pwrap_ok = false;
++				raw_pwr = 0;
++				raw_vup = 0;
++			}
++		}
++
++		if (!raw_vup && !raw_vdn) {
++			chord_latch = false;
++		}
++
++		int want[4] = { raw_pwr, 0, 0, 0 };
++		if (raw_vup && raw_vdn) {
++			/* Simultaneous Vol+ + Vol- maps to Home/Menu (key 3). */
++			chord_latch = true;
++			want[3] = 1;
++		} else if (!chord_latch) {
++			want[1] = raw_vup;
++			want[2] = raw_vdn;
++		}
++
++		/* Dispatch releases before presses so Vol+/Vol- -> Home transitions cleanly. */
++		for (int k = 0; k < 4; k++) {
++			if (!want[k] && reported[k]) {
++				reported[k] = 0;
++				printf("EOS KEYS: key=%d (%s) up (kp=%#x top=%#x)\n",
++				    k, key_names[k], kp_m1, top);
++				sweet_hid_key(k, 0);
++			}
++		}
++		for (int k = 0; k < 4; k++) {
++			if (want[k] && !reported[k]) {
++				reported[k] = 1;
++				printf("EOS KEYS: key=%d (%s) down (kp=%#x top=%#x)\n",
++				    k, key_names[k], kp_m1, top);
++				sweet_hid_key(k, 1);
++			}
++		}
++
++		eos_keys_wait_20ms();
++	}
++}
++
++void
++eos_keys_init(void)
++{
++	if (ek.started) {
++		return;
++	}
++	ek.started = true;
++
++	int enabled = 1;
++	(void)PE_parse_boot_argn("eoskeys", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("EOS KEYS: disabled (eoskeys=0)\n");
++		return;
++	}
++
++	DTEntry node;
++	uintptr_t const *reg = NULL;
++	unsigned int prop_sz = 0;
++	if (SecureDTLookupEntry(NULL, "/eos-keys", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &prop_sz) != kSuccess ||
++	    prop_sz < 4 * sizeof(uintptr_t)) {
++		printf("EOS KEYS: no /eos-keys node, skipping\n");
++		return;
++	}
++
++	ek.kp_pa = (uint64_t)reg[0];
++	ek.kp_regs = ml_io_map(reg[0], reg[1]);
++	ek.pwrap_pa = (uint64_t)reg[2];
++	ek.pwrap_regs = ml_io_map(reg[2], reg[3]);
++	if (!ek.kp_regs && !ek.pwrap_regs) {
++		printf("EOS KEYS: ml_io_map failed (kp=0x%llx pwrap=0x%llx)\n",
++		    ek.kp_pa, ek.pwrap_pa);
++		return;
++	}
++
++	uint16_t kp_sta = 0, kp_m1 = 0, top = 0;
++	if (ek.kp_regs) {
++		kp_sta = kp_rd16(KP_STA);
++		kp_m1 = kp_rd16(KP_MEM1);
++		ek.kp_ok = (kp_m1 != 0 || kp_rd16(KP_MEM2) != 0);
++	}
++	if (ek.pwrap_regs) {
++		ek.pwrap_ok = eos_pwrap_read16(MT6358_TOPSTATUS, &top);
++	}
++
++	printf("EOS KEYS: kp@0x%llx (%s STA=%#x MEM1=%#x) pwrap@0x%llx (%s TOPSTATUS=%#x)\n",
++	    ek.kp_pa, ek.kp_ok ? "ok" : "unavailable", kp_sta, kp_m1,
++	    ek.pwrap_pa, ek.pwrap_ok ? "ok" : "unavailable", top);
++
++	if (!ek.kp_ok && !ek.pwrap_ok) {
++		printf("EOS KEYS: no active key source, skipping poll thread\n");
++		return;
++	}
++
++	thread_t th;
++	if (kernel_thread_start(eos_keys_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		printf("EOS KEYS: kernel_thread_start failed\n");
++	}
++}
++
++#else
++typedef int eos_keys_unused_tu_t;
++#endif /* ARM64_BOARD_CONFIG_SWEET && EOS */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 3f48611..d36834b 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1003,6 +1003,13 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 
+ iofrootx:
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET) && defined(EOS)
++	{
++		extern void eos_keys_init(void);
++		eos_keys_init();
++	}
++#endif
++
+ 	IOService::setRootMedia(service);
+ 
+ 	if ((gIOKitDebug & (kIOLogDTree | kIOLogServiceTree | kIOLogMemory)) && !debugInfoPrintedOnce) {

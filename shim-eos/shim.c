@@ -284,7 +284,7 @@ void shim_main(uint64_t dtb)
 	print_wdt_status(&wdt);
 	con_range("FRAMEBUFFER", fb_pa, fb_sz, fdt_info.fb_base ? GREEN : YELLOW);
 	if (fdt_info.lcm_name[0])
-		con_str("PANEL LCM", fdt_info.lcm_name);
+		con_str("LCM", fdt_info.lcm_name);
 	if (fdt_info.initrd_end > fdt_info.initrd_start)
 		con_range("INITRD", fdt_info.initrd_start, fdt_info.initrd_end - fdt_info.initrd_start, WHITE);
 
