@@ -42,6 +42,24 @@ static int starts_with(const char *s, const char *prefix)
 	return 1;
 }
 
+/* Check whether an FDT NUL-separated stringlist [val .. val+len) contains want */
+static int strlist_contains(uintptr_t val, uint32_t len, const char *want)
+{
+	const char *buf = (const char *)val;
+	uint32_t i = 0;
+	while (i < len) {
+		uint32_t j = 0;
+		while (i + j < len && buf[i + j] && want[j] && buf[i + j] == want[j])
+			j++;
+		if (want[j] == 0 && (i + j == len || buf[i + j] == 0))
+			return 1;
+		while (i < len && buf[i] != 0)
+			i++;
+		i++;
+	}
+	return 0;
+}
+
 static void copy_str(char *dst, const char *src, unsigned max_len)
 {
 	unsigned i = 0;
@@ -126,6 +144,8 @@ void fdt_scan_eos(uintptr_t fdt, struct eos_fdt_info *info)
 
 	int depth = 0;
 	int in_chosen = 0, in_memory = 0, in_rsv_parent = 0, in_rsv_child = 0;
+	int d2_is_toprgu = 0, d2_has_reg = 0;
+	uint64_t d2_reg_base = 0, d2_reg_size = 0;
 	uint32_t root_ac = 2, root_sc = 2;
 	uint32_t rsv_ac = 2, rsv_sc = 2;
 	uint32_t fb_lo = 0, fb_hi = 0;
@@ -143,6 +163,10 @@ void fdt_scan_eos(uintptr_t fdt, struct eos_fdt_info *info)
 				in_chosen = streq(name, "chosen") || starts_with(name, "chosen@");
 				in_memory = streq(name, "memory") || starts_with(name, "memory@");
 				in_rsv_parent = streq(name, "reserved-memory");
+				d2_is_toprgu = 0;
+				d2_has_reg = 0;
+				d2_reg_base = 0;
+				d2_reg_size = 0;
 			} else if (depth == 3 && in_rsv_parent) {
 				in_rsv_child = 1;
 				for (unsigned i = 0; i < sizeof(cur_rsv); i++)
@@ -157,9 +181,15 @@ void fdt_scan_eos(uintptr_t fdt, struct eos_fdt_info *info)
 					info->rsv[info->n_rsv++] = cur_rsv;
 				in_rsv_child = 0;
 			} else if (depth == 2) {
+				if (d2_is_toprgu && d2_has_reg && d2_reg_base != 0 && d2_reg_size >= 4) {
+					info->toprgu_base = d2_reg_base;
+					info->toprgu_size = d2_reg_size;
+				}
 				in_chosen = 0;
 				in_memory = 0;
 				in_rsv_parent = 0;
+				d2_is_toprgu = 0;
+				d2_has_reg = 0;
 			}
 			depth--;
 			if (depth <= 0)
@@ -215,6 +245,18 @@ void fdt_scan_eos(uintptr_t fdt, struct eos_fdt_info *info)
 					rsv_ac = be32(val);
 				else if (streq(pname, "#size-cells") && len == 4)
 					rsv_sc = be32(val);
+			} else if (depth == 2) {
+				if (streq(pname, "compatible") && strlist_contains(val, len, "mediatek,toprgu")) {
+					d2_is_toprgu = 1;
+				} else if (streq(pname, "reg")) {
+					uint32_t stride = (root_ac + root_sc) * 4;
+					if (stride && len >= stride) {
+						d2_reg_base = root_ac == 2 ? be64(val) : be32(val);
+						d2_reg_size = root_sc == 2 ? be64(val + root_ac * 4)
+									   : be32(val + root_ac * 4);
+						d2_has_reg = 1;
+					}
+				}
 			} else if (depth == 3 && in_rsv_child) {
 				if (streq(pname, "reg")) {
 					uint32_t stride = (rsv_ac + rsv_sc) * 4;

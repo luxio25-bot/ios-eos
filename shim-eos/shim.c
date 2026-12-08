@@ -178,10 +178,82 @@ static void compute_best_free(const struct eos_fdt_info *fi, uintptr_t dtb_pa,
 static struct eos_fdt_info fdt_info;
 static struct loader_conflict loader_err;
 
+#define MTK_WDT_MODE_ENABLE	0x00000001U
+#define MTK_WDT_MODE_KEY	0x22000000U
+
+struct wdt_state {
+	int present;
+	uint64_t base;
+	uint32_t before;
+	uint32_t after;
+};
+
+static void mtk_wdt_disable(const struct eos_fdt_info *fi, struct wdt_state *ws)
+{
+	ws->present = 0;
+	ws->base = 0;
+	ws->before = 0;
+	ws->after = 0;
+
+	/* Strict guard: never touch MMIO if mediatek,toprgu is absent from live FDT (e.g. QEMU). */
+	if (!fi || !fi->valid || fi->toprgu_base == 0 || fi->toprgu_size < 4 ||
+	    (fi->toprgu_base & 3ULL))
+		return;
+
+	volatile uint32_t *wdt_mode = (volatile uint32_t *)(uintptr_t)fi->toprgu_base;
+	uint32_t before = *wdt_mode;
+	__asm__ volatile("dsb sy" ::: "memory");
+	*wdt_mode = (before & ~MTK_WDT_MODE_ENABLE) | MTK_WDT_MODE_KEY;
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	uint32_t after = *wdt_mode;
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	ws->present = 1;
+	ws->base = fi->toprgu_base;
+	ws->before = before;
+	ws->after = after;
+}
+
+static void put_hex32(char *dst, uint32_t v)
+{
+	static const char hx[] = "0123456789ABCDEF";
+	dst[0] = '0';
+	dst[1] = 'x';
+	for (int i = 0; i < 8; i++)
+		dst[2 + i] = hx[(v >> (28 - 4 * i)) & 0xf];
+}
+
+static void print_wdt_status(const struct wdt_state *ws)
+{
+	if (!ws->present) {
+		con_str_color("WDT", "skipped (no toprgu)", YELLOW);
+		return;
+	}
+	/* Format: "0xXXXXXXXX -> 0xXXXXXXXX (DISABLED)" */
+	char msg[44];
+	const char *suffix = (ws->after & MTK_WDT_MODE_ENABLE) ? " (STILL ON!)" : " (DISABLED)";
+	put_hex32(msg, ws->before);
+	msg[10] = ' ';
+	msg[11] = '-';
+	msg[12] = '>';
+	msg[13] = ' ';
+	put_hex32(msg + 14, ws->after);
+	int p = 24;
+	for (int i = 0; suffix[i]; i++)
+		msg[p++] = suffix[i];
+	msg[p] = 0;
+	con_str_color("WDT", msg, (ws->after & MTK_WDT_MODE_ENABLE) ? RED : GREEN);
+}
+
 void shim_main(uint64_t dtb)
 {
+	struct wdt_state wdt;
+
 	stage = "fdt_scan";
 	fdt_scan_eos((uintptr_t)dtb, &fdt_info);
+
+	stage = "wdt_disable";
+	mtk_wdt_disable(&fdt_info, &wdt);
 
 	uintptr_t fb_pa = fdt_info.fb_base ? (uintptr_t)fdt_info.fb_base : FB_FALLBACK;
 	uint32_t fb_sz = fdt_info.fb_size ? fdt_info.fb_size : (FB_STRIDE * FB_H);
@@ -209,6 +281,7 @@ void shim_main(uint64_t dtb)
 	con_str_color("  TGran4", decode_tgran4(tg4), tg4 != 0xf ? GREEN : RED);
 
 	con_hex2("LIVE FDT (x0)", "pa=", (uint32_t)dtb, "sz=", fdt_info.total_size);
+	print_wdt_status(&wdt);
 	con_range("FRAMEBUFFER", fb_pa, fb_sz, fdt_info.fb_base ? GREEN : YELLOW);
 	if (fdt_info.lcm_name[0])
 		con_str("PANEL LCM", fdt_info.lcm_name);

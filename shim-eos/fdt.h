@@ -27,6 +27,8 @@ struct eos_fdt_info {
 	char lcm_name[48];
 	uint64_t initrd_start;
 	uint64_t initrd_end;
+	uint64_t toprgu_base;
+	uint64_t toprgu_size;
 	int n_mem;
 	struct mem_range mem[MAX_MEM_RANGES];
 	int n_rsv;

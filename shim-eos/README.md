@@ -11,6 +11,7 @@ Position-independent ARM64 bare-metal bootloader (`MMU off`, `EL1`, zero `ABS64`
    ./build.sh
    ```
    - Scans the live FDT passed in `x0` by MediaTek Little Kernel.
+   - Disables the MediaTek hardware watchdog (`mtk_wdt_disable()`, `WDT_MODE` key `0x22000000`) strictly when `compatible = "mediatek,toprgu"` is present in the live FDT (safely skipped on QEMU `virt`).
    - Locates the active splash framebuffer dynamically from `/chosen/atag,videolfb-fb_base_{l,h}` and `atag,videolfb-vramSize` (fallback `0x7e605000`).
    - Displays `CurrentEL`, `MIDR_EL1`, `MPIDR_EL1`, `CNTFRQ_EL0`, `ID_AA64MMFR0_EL1` (`TGran16` / `TGran4`), `/memory` banks, all `/reserved-memory` (`mblock-*`) regions, and the largest 2 MiB-aligned contiguous free RAM window.
    - Parks cleanly in `wfi` without modifying system state.
