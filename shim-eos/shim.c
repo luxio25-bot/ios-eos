@@ -23,6 +23,13 @@ extern char _head[], _end[];
 
 static const char *stage;
 
+struct mtk_disp_state;
+static struct eos_fdt_info fdt_info;
+static struct loader_conflict loader_err;
+static void mirror_pingpong_fb(const struct eos_fdt_info *fi, uintptr_t active_pa, uint32_t stride);
+static void mtk_disp_flush(const struct mtk_disp_state *ds);
+static const struct mtk_disp_state *exc_disp_ptr(void);
+
 void secondary_main(uint64_t idx)
 {
 	(void)idx;
@@ -32,13 +39,18 @@ void secondary_main(uint64_t idx)
 
 void exc_handler(uint64_t slot, uint64_t *regs)
 {
+	if (!con_fb)
+		con_set_fb(FB_FALLBACK, FB_STRIDE_MTK);
 	con_clear(RED);
-	switch (slot & 3) {
-	case 0: con_str("PANIC", "SYNC EXCEPTION"); break;
-	case 1: con_str("PANIC", "IRQ EXCEPTION"); break;
-	case 2: con_str("PANIC", "FIQ EXCEPTION"); break;
-	default: con_str("PANIC", "SERROR EXCEPTION"); break;
-	}
+	uint64_t kind = slot & 3;
+	if (kind == 0)
+		con_str("PANIC", "SYNC EXCEPTION");
+	else if (kind == 1)
+		con_str("PANIC", "IRQ EXCEPTION");
+	else if (kind == 2)
+		con_str("PANIC", "FIQ EXCEPTION");
+	else
+		con_str("PANIC", "SERROR EXCEPTION");
 	con_hex2("SLOT/CPU", "slot=", (uint32_t)slot, "mpidr=", (uint32_t)rsr("mpidr_el1"));
 	con_str("STAGE", stage ? stage : "early");
 	con_hex("ESR_EL1", rsr("esr_el1"));
@@ -50,6 +62,8 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 	con_hex("X30 (LR)", regs[29]);
 	con_skip();
 	con_str("HALT", "Hold Power ~10s to reboot");
+	mirror_pingpong_fb(&fdt_info, (uintptr_t)con_fb, con_stride);
+	mtk_disp_flush(exc_disp_ptr());
 	for (;;)
 		__asm__ volatile("wfi");
 }
@@ -113,7 +127,7 @@ static void compute_best_free(const struct eos_fdt_info *fi, uintptr_t dtb_pa,
 		ne++;
 	}
 	if (fb_pa) {
-		uint64_t sz = fb_sz ? fb_sz : (FB_STRIDE * FB_H);
+		uint64_t sz = fb_sz ? fb_sz : ((uint64_t)con_stride * FB_H);
 		excl[ne].start = fb_pa;
 		excl[ne].end = fb_pa + sz;
 		ne++;
@@ -175,8 +189,12 @@ static void compute_best_free(const struct eos_fdt_info *fi, uintptr_t dtb_pa,
 	}
 }
 
-static struct eos_fdt_info fdt_info;
-static struct loader_conflict loader_err;
+static struct mtk_disp_state disp_state;
+
+static const struct mtk_disp_state *exc_disp_ptr(void)
+{
+	return &disp_state;
+}
 
 #define MTK_WDT_MODE_ENABLE	0x00000001U
 #define MTK_WDT_MODE_KEY	0x22000000U
@@ -245,22 +263,267 @@ static void print_wdt_status(const struct wdt_state *ws)
 	con_str_color("WDT", msg, (ws->after & MTK_WDT_MODE_ENABLE) ? RED : GREEN);
 }
 
+/*
+ * MediaTek MT6768 display hardware probe (DISP_OVL0 @ 0x1400b000, DISP_OVL0_2L @
+ * 0x1400c000, MMSYS_CONFIG @ 0x14000000, DSI0 @ 0x14014000).
+ *
+ * Root cause of frozen MI logo on unlocked Redmi 10 (verified in lk.img):
+ *  - mt_disp_init() (0x4c400910) allocates 3 buffers (pitch = 1088 * 4 = 4352 B,
+ *    single frame = 0x9f6000 B) + DAL, writes Buffer #0 into /chosen/atag,videolfb,
+ *    and ping-pongs OVL0 Layer 0 between Buffer #2 (fb_base + 0x13ec000) and Buffer #0.
+ *  - After the 2nd flip (unlocked padlock / "Powered by android"), OVL0_L0_ADDR
+ *    (0x1400bf40) points at Buffer #2 (fb_offset_logo == 2).
+ *  - mt_free_logo_from_mblock() (0x4c400dd0 -> 0x4c400e60) copies Buffer #2 to
+ *    Buffer #0 and calls mt_disp_update() WITHOUT setting fb_is_dirty = 1, so
+ *    mt_disp_update() skips _mtkfb_internal_pan_display() (0x4c400d2a) and leaves
+ *    DISP_OVL0 scanning out Buffer #2 while /chosen/atag,videolfb points at Buffer #0!
+ *
+ * Reading OVL_L<n>_ADDR (+0xf40 + n*0x20) and OVL_L<n>_PITCH (+0x044 + n*0x20)
+ * directly from the ungated OVL block yields the exact live DRAM address and row
+ * stride actively scanned out by the panel.
+ */
+#define MMSYS_CG_CON0_OFF	0x100U
+#define MMSYS_CG0_DISP_OVL0	(1U << 7)
+#define MMSYS_CG0_DISP_OVL0_2L	(1U << 8)
+#define MMSYS_CG0_DSI0_MASK	(3U << 16)
+
+#define OVL_STA_OFF		0x000U
+#define OVL_EN_OFF		0x00cU
+#define OVL_SRC_CON_OFF		0x02cU
+#define OVL_L0_CON_OFF		0x030U
+#define OVL_L0_SRC_SIZE_OFF	0x038U
+#define OVL_L0_PITCH_OFF	0x044U
+#define OVL_L0_ADDR_OFF		0xf40U
+
+#define DSI_START_OFF		0x000U
+#define DSI_MODE_CON_OFF	0x014U
+
+struct mtk_disp_state {
+	int present;
+	int which_ovl;		/* 0 = OVL0, 1 = OVL0_2L */
+	int active_layer;
+	uint32_t cg0;
+	uint32_t ovl_en;
+	uint32_t src_con;
+	uintptr_t fb_pa;
+	uint32_t pitch;
+	uint32_t lcon;
+	uint32_t lsize;
+	int dsi_valid;
+	uint64_t dsi_base;
+	uint32_t dsi_mode;
+};
+
+static uint32_t mmio_r32(uintptr_t addr)
+{
+	return *(volatile const uint32_t *)addr;
+}
+
+static void probe_one_ovl(uintptr_t base, int which, int max_layers,
+			  const struct eos_fdt_info *fi, struct mtk_disp_state *ds)
+{
+	uint32_t en = mmio_r32(base + OVL_EN_OFF);
+	uint32_t src = mmio_r32(base + OVL_SRC_CON_OFF);
+
+	if (!ds->present) {
+		ds->present = 1;
+		ds->which_ovl = which;
+		ds->ovl_en = en;
+		ds->src_con = src;
+	}
+	if (!(en & 1U))
+		return;
+
+	uint32_t mask = src & ((1U << max_layers) - 1U);
+	if (!mask)
+		return;
+
+	/*
+	 * Pick the enabled 32-bpp primary scanout layer (pitch >= FB_W * 4 = 4320 B).
+	 * Note: LK's DAL assert overlay on Layer 3 is 16-bpp RGB565 (pitch = 2160 B)
+	 * with 0x0000 color-key transparency; if enabled on top of Layer 0, clear it
+	 * in RAM (inside the reserved framebuffer mblock) so it is 100% transparent
+	 * without touching OVL/MUTEX shadow registers.
+	 */
+	for (int l = 0; l < max_layers; l++) {
+		if (!(mask & (1U << l)))
+			continue;
+		uint32_t addr = mmio_r32(base + OVL_L0_ADDR_OFF + (uint32_t)l * 0x20U);
+		uint32_t pitch = mmio_r32(base + OVL_L0_PITCH_OFF + (uint32_t)l * 0x20U) & 0xffffU;
+		uint32_t lcon = mmio_r32(base + OVL_L0_CON_OFF + (uint32_t)l * 0x20U);
+		uint32_t lsize = mmio_r32(base + OVL_L0_SRC_SIZE_OFF + (uint32_t)l * 0x20U);
+
+		if (addr >= 0x40000000U && !(addr & 3U) &&
+		    pitch >= (uint32_t)(FB_W * 4) && pitch <= 16384U && !(pitch & 3U)) {
+			if (ds->fb_pa == 0) {
+				ds->which_ovl = which;
+				ds->ovl_en = en;
+				ds->src_con = src;
+				ds->active_layer = l;
+				ds->fb_pa = (uintptr_t)addr;
+				ds->pitch = pitch;
+				ds->lcon = lcon;
+				ds->lsize = lsize;
+			}
+		} else if (l > 0 && pitch == (uint32_t)(FB_W * 2) &&
+			   addr >= 0x40000000U && !(addr & 3U) &&
+			   fi->rsv_fb_base && fi->rsv_fb_size &&
+			   (uint64_t)addr >= fi->rsv_fb_base &&
+			   (uint64_t)addr + (uint64_t)(FB_W * FB_H * 2) <=
+			   fi->rsv_fb_base + fi->rsv_fb_size) {
+			/* Clear 16-bpp RGB565 DAL layer to 0x0000 (transparent color key) */
+			volatile uint32_t *dal = (volatile uint32_t *)(uintptr_t)addr;
+			uint32_t words = (FB_W * FB_H * 2) / 4;
+			for (uint32_t i = 0; i < words; i++)
+				dal[i] = 0;
+		}
+	}
+}
+
+static void mtk_disp_probe(const struct eos_fdt_info *fi, struct mtk_disp_state *ds)
+{
+	for (unsigned i = 0; i < sizeof(*ds); i++)
+		((volatile uint8_t *)ds)[i] = 0;
+
+	/* Strict QEMU safety guard: never touch display MMIO without mediatek,disp_ovl0* in FDT */
+	if (!fi || !fi->valid || (fi->ovl0_base == 0 && fi->ovl0_2l_base == 0))
+		return;
+
+	int ovl0_clk_on = (fi->ovl0_base != 0);
+	int ovl0_2l_clk_on = 0;
+	int dsi0_clk_on = 0;
+
+	if (fi->mmsys_base != 0 && fi->mmsys_size >= 0x110 && !(fi->mmsys_base & 3ULL)) {
+		uint32_t cg0 = mmio_r32((uintptr_t)fi->mmsys_base + MMSYS_CG_CON0_OFF);
+		ds->cg0 = cg0;
+		/* In MT6768 MMSYS_CG_CON0, bit == 0 means clock enabled, bit == 1 means gated */
+		ovl0_clk_on = ((cg0 & MMSYS_CG0_DISP_OVL0) == 0);
+		ovl0_2l_clk_on = ((cg0 & MMSYS_CG0_DISP_OVL0_2L) == 0);
+		dsi0_clk_on = ((cg0 & MMSYS_CG0_DSI0_MASK) == 0);
+	}
+
+	if (ovl0_clk_on && fi->ovl0_base != 0 && fi->ovl0_size >= 0x1000 && !(fi->ovl0_base & 3ULL))
+		probe_one_ovl((uintptr_t)fi->ovl0_base, 0, 4, fi, ds);
+
+	if (ds->fb_pa == 0 && ovl0_2l_clk_on && fi->ovl0_2l_base != 0 &&
+	    fi->ovl0_2l_size >= 0x1000 && !(fi->ovl0_2l_base & 3ULL))
+		probe_one_ovl((uintptr_t)fi->ovl0_2l_base, 1, 2, fi, ds);
+
+	if (dsi0_clk_on && fi->dsi0_base != 0 && fi->dsi0_size >= 0x100 && !(fi->dsi0_base & 3ULL)) {
+		ds->dsi_valid = 1;
+		ds->dsi_base = fi->dsi0_base;
+		ds->dsi_mode = mmio_r32((uintptr_t)fi->dsi0_base + DSI_MODE_CON_OFF);
+	}
+}
+
+/*
+ * If LK's reserved framebuffer mblock holds both ping-pong buffers (Buffer #0 at
+ * rsv_fb_base and Buffer #2 at rsv_fb_base + 2 * frame_sz), mirror the rendered
+ * diagnostic frame to the alternate ping-pong buffer so even an unlatched OVL
+ * shadow register cannot hide the diagnostic screen. Strictly bounded inside
+ * [rsv_fb_base .. rsv_fb_base + rsv_fb_size); never runs on QEMU (no rsv_fb_base).
+ */
+static void mirror_pingpong_fb(const struct eos_fdt_info *fi, uintptr_t active_pa, uint32_t stride)
+{
+	if (!fi || !fi->rsv_fb_base || !fi->rsv_fb_size || !active_pa || (active_pa & 7UL))
+		return;
+	uint64_t frame_sz = (uint64_t)stride * FB_H;
+	uint64_t rsv_lo = fi->rsv_fb_base;
+	uint64_t rsv_hi = rsv_lo + fi->rsv_fb_size;
+	if ((uint64_t)active_pa < rsv_lo || (uint64_t)active_pa + frame_sz > rsv_hi)
+		return;
+
+	uint64_t alt_pa = ((uint64_t)active_pa == rsv_lo) ? (rsv_lo + 2ULL * frame_sz) : rsv_lo;
+	if (alt_pa == (uint64_t)active_pa || (alt_pa & 7ULL) ||
+	    alt_pa < rsv_lo || alt_pa + frame_sz > rsv_hi)
+		return;
+
+	volatile uint64_t *dst = (volatile uint64_t *)(uintptr_t)alt_pa;
+	volatile const uint64_t *src = (volatile const uint64_t *)active_pa;
+	uint64_t words = frame_sz / 8;
+	for (uint64_t i = 0; i < words; i++)
+		dst[i] = src[i];
+}
+
+static void mtk_disp_flush(const struct mtk_disp_state *ds)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+	/*
+	 * All eos panels (nt36672c / ft8722) run in continuous 60 Hz DSI Video Mode
+	 * ((DSI_MODE_CON & 3) == 1 = SYNC_PULSE_VDO_MODE), where DISP_OVL0 + RDMA0
+	 * scan out DRAM automatically on every VSYNC and DSI_START must NOT be toggled.
+	 * Only pulse DSI_START if a panel is ever found in Command Mode ((mode & 3) == 0).
+	 */
+	if (ds && ds->present && ds->fb_pa && ds->dsi_valid && ((ds->dsi_mode & 3U) == 0)) {
+		volatile uint32_t *dsi_start = (volatile uint32_t *)(uintptr_t)(ds->dsi_base + DSI_START_OFF);
+		*dsi_start = 0;
+		__asm__ volatile("dsb sy" ::: "memory");
+		*dsi_start = 1;
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+}
+
+static const char *fb_source_label(int src)
+{
+	if (src == EOS_FB_OVL_HW)
+		return "FB (ovl-hw)";
+	if (src == EOS_FB_ATAG_BLOB)
+		return "FB (videolfb)";
+	if (src == EOS_FB_RSV_MBLOCK)
+		return "FB (mblock)";
+	if (src == EOS_FB_ATAG_CELLS)
+		return "FB (fdt-cells)";
+	return "FB (fallback)";
+}
+
 void shim_main(uint64_t dtb)
 {
 	struct wdt_state wdt;
 
+	/* Guard against 32-bit sign-extension from AArch32 bootloader handoff */
+	if ((dtb >> 32) == 0xffffffffULL)
+		dtb &= 0xffffffffULL;
+
 	stage = "fdt_scan";
 	fdt_scan_eos((uintptr_t)dtb, &fdt_info);
 
+	/* Pre-seed fallback console pointer before any MMIO access so exc_handler works */
+	con_set_fb(fdt_info.fb_base ? (uintptr_t)fdt_info.fb_base : FB_FALLBACK,
+		   (fdt_info.toprgu_base || fdt_info.ovl0_base) ? FB_STRIDE_MTK : FB_STRIDE_QEMU);
+
+	/*
+	 * Disable TopRGU 30s hardware watchdog immediately after FDT scan (strictly
+	 * skipped on QEMU where mediatek,toprgu is absent).
+	 */
 	stage = "wdt_disable";
 	mtk_wdt_disable(&fdt_info, &wdt);
 
+	/*
+	 * Probe live DISP_OVL0 / DISP_OVL0_2L hardware scanout address & pitch when
+	 * present in FDT (strictly skipped on QEMU). Overrides stale Buffer #0 reported
+	 * by /chosen/atag,videolfb when LK's mt_free_logo_from_mblock() leaves OVL0 on
+	 * Buffer #2 (fb_base + 2 * 0x9f6000) with hardware pitch 4352 (1088 * 4).
+	 */
+	stage = "disp_probe";
+	mtk_disp_probe(&fdt_info, &disp_state);
+
 	uintptr_t fb_pa = fdt_info.fb_base ? (uintptr_t)fdt_info.fb_base : FB_FALLBACK;
-	uint32_t fb_sz = fdt_info.fb_size ? fdt_info.fb_size : (FB_STRIDE * FB_H);
+	uint32_t fb_stride = (fdt_info.toprgu_base || fdt_info.ovl0_base) ?
+			     FB_STRIDE_MTK : FB_STRIDE_QEMU;
+	uint32_t fb_sz = fdt_info.fb_size ? fdt_info.fb_size : (fb_stride * FB_H);
+	int fb_src = fdt_info.fb_source;
+
+	if (disp_state.fb_pa != 0) {
+		fb_pa = disp_state.fb_pa;
+		fb_stride = disp_state.pitch ? disp_state.pitch : FB_STRIDE_MTK;
+		fb_sz = fb_stride * FB_H;
+		fb_src = EOS_FB_OVL_HW;
+	}
 
 	stage = "console_init";
-	con_set_fb(fb_pa);
+	con_set_fb(fb_pa, fb_stride);
 	con_clear(NAVY);
+	mtk_disp_flush(&disp_state);
 
 	con_title("=== IOS-EOS BARE-METAL SHIM & XNU LOADER (MT6768) ===");
 
@@ -282,7 +545,21 @@ void shim_main(uint64_t dtb)
 
 	con_hex2("LIVE FDT (x0)", "pa=", (uint32_t)dtb, "sz=", fdt_info.total_size);
 	print_wdt_status(&wdt);
-	con_range("FRAMEBUFFER", fb_pa, fb_sz, fdt_info.fb_base ? GREEN : YELLOW);
+	if (disp_state.present) {
+		con_hex2(disp_state.which_ovl ? "OVL0_2L HW" : "OVL0 HW",
+			 "en=", disp_state.ovl_en, "src=", disp_state.src_con);
+		con_hex2("OVL L/STRIDE", "pa=", (uint32_t)disp_state.fb_pa, "str=", fb_stride);
+		if (disp_state.dsi_valid) {
+			con_str_color("DSI0 MODE",
+				      (disp_state.dsi_mode & 3U) ? "VIDEO MODE (60Hz auto-DMA)" :
+								   "CMD MODE (DSI_START pulse)",
+				      CYAN);
+		}
+	}
+	con_range(fb_source_label(fb_src), fb_pa, fb_sz,
+		  (fb_src == EOS_FB_OVL_HW || fdt_info.fb_base) ? GREEN : YELLOW);
+	if (fdt_info.fb_base && fdt_info.fb_base != fb_pa)
+		con_range("FDT VIDEOLFB", fdt_info.fb_base, fdt_info.fb_size, YELLOW);
 	if (fdt_info.lcm_name[0])
 		con_str("LCM", fdt_info.lcm_name);
 	if (fdt_info.initrd_end > fdt_info.initrd_start)
@@ -322,7 +599,9 @@ void shim_main(uint64_t dtb)
 	if (loader_has_payload(&fdt_info)) {
 		stage = "loader_boot";
 		con_title("--- XNU EOS-4K LOADER ---");
-		const char *err = loader_boot_eos((uintptr_t)dtb, &fdt_info, fb_pa, fb_sz, &loader_err);
+		mtk_disp_flush(&disp_state);
+		const char *err = loader_boot_eos((uintptr_t)dtb, &fdt_info,
+						  fb_pa, fb_sz, fb_stride, &loader_err);
 
 		/* Reachable only if loader aborted (overlap or corrupt header): show RED alert */
 		con_clear(RED);
@@ -341,9 +620,13 @@ void shim_main(uint64_t dtb)
 		con_skip();
 		con_str_color("SAFETY", "0 BYTES WRITTEN TO TARGET RAM (EMI MPU SAFE)", GREEN);
 		con_str_color("STATUS", "PARKED IN WFI (Hold Power ~10s to reboot)", YELLOW);
+		mirror_pingpong_fb(&fdt_info, fb_pa, fb_stride);
+		mtk_disp_flush(&disp_state);
 	} else {
 		con_str("MODE", "DIAGNOSTIC ONLY (no SWEETXNU payload)");
 		con_str_color("STATUS", "PARKED IN WFI (Hold Power ~10s to reboot)", YELLOW);
+		mirror_pingpong_fb(&fdt_info, fb_pa, fb_stride);
+		mtk_disp_flush(&disp_state);
 	}
 
 	stage = "parked";

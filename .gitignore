@@ -12,3 +12,4 @@ shim-eos/*.adt
 xnu/out/
 xnu/out-*/
 __pycache__/
+tools/.avb_testkey_*.pem

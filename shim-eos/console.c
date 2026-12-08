@@ -13,20 +13,26 @@
 #define MARGIN_Y	24
 #define LABEL_COLS	16
 
-volatile uint32_t *con_fb = (volatile uint32_t *)FB_FALLBACK;
+volatile uint32_t *con_fb;
+uint32_t con_stride = FB_STRIDE_MTK;
 static uint32_t con_bg;
 static int row;
 
-void con_set_fb(uintptr_t phys)
+void con_set_fb(uintptr_t phys, uint32_t stride_bytes)
 {
 	if (phys && !(phys & 3UL))
 		con_fb = (volatile uint32_t *)phys;
+	if (stride_bytes >= (uint32_t)(FB_W * 4) && stride_bytes <= 16384U && !(stride_bytes & 3U))
+		con_stride = stride_bytes;
 }
 
 void con_clear(uint32_t bg)
 {
+	if (!con_fb)
+		return;
+	uint32_t row_words = con_stride / 4;
 	for (int y = 0; y < FB_H; y++) {
-		volatile uint32_t *line = con_fb + y * (FB_STRIDE / 4);
+		volatile uint32_t *line = con_fb + (uintptr_t)y * row_words;
 		for (int x = 0; x < FB_W; x++)
 			line[x] = bg;
 	}
@@ -36,18 +42,22 @@ void con_clear(uint32_t bg)
 
 static void put_char(int col, char ch, uint32_t fg)
 {
+	if (!con_fb)
+		return;
 	if (ch < 0x20 || ch > 0x7e)
 		ch = '?';
 	const unsigned char *g = font8x16[ch - 0x20];
 	int x0 = MARGIN_X + col * CH_W, y0 = MARGIN_Y + row * CH_H;
 	if (x0 + CH_W > FB_W || y0 + CH_H > FB_H)
 		return;
+	uint32_t row_words = con_stride / 4;
 	for (int gy = 0; gy < 16; gy++)
 		for (int gx = 0; gx < 8; gx++) {
 			uint32_t c = (g[gy] & (0x80 >> gx)) ? fg : con_bg;
 			for (int sy = 0; sy < SCALE; sy++) {
-				volatile uint32_t *p = con_fb + (y0 + gy * SCALE + sy) * (FB_STRIDE / 4)
-						       + x0 + gx * SCALE;
+				volatile uint32_t *p = con_fb +
+						       (uintptr_t)(y0 + gy * SCALE + sy) * row_words +
+						       x0 + gx * SCALE;
 				for (int sx = 0; sx < SCALE; sx++)
 					p[sx] = c;
 			}

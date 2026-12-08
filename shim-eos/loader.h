@@ -22,5 +22,5 @@ int loader_has_payload(const struct eos_fdt_info *fi);
  * short static message and fills *conflict if a memory conflict occurred.
  */
 const char *loader_boot_eos(uintptr_t dtb_pa, const struct eos_fdt_info *fi,
-			    uintptr_t fb_pa, uint32_t fb_sz,
+			    uintptr_t fb_pa, uint32_t fb_sz, uint32_t fb_stride,
 			    struct loader_conflict *conflict);

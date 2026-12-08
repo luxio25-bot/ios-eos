@@ -62,17 +62,43 @@ typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 
 static void copy64(uintptr_t dst, uintptr_t src, uint64_t n)
 {
+	if ((dst | src) & 7UL) {
+		volatile uint8_t *db = (volatile uint8_t *)dst;
+		volatile const uint8_t *sb = (volatile const uint8_t *)src;
+		for (uint64_t i = 0; i < n; i++)
+			db[i] = sb[i];
+		return;
+	}
 	volatile uint64_t *d = (volatile uint64_t *)dst;
 	volatile const uint64_t *s = (volatile const uint64_t *)src;
-	for (uint64_t i = 0; i < (n + 7) / 8; i++)
+	uint64_t words = n / 8;
+	for (uint64_t i = 0; i < words; i++)
 		d[i] = s[i];
+	if (n & 7ULL) {
+		volatile uint8_t *db = (volatile uint8_t *)(dst + words * 8);
+		volatile const uint8_t *sb = (volatile const uint8_t *)(src + words * 8);
+		for (uint64_t i = 0; i < (n & 7ULL); i++)
+			db[i] = sb[i];
+	}
 }
 
 static void zero64(uintptr_t dst, uint64_t n)
 {
+	if (dst & 7UL) {
+		volatile uint8_t *db = (volatile uint8_t *)dst;
+		for (uint64_t i = 0; i < n; i++)
+			db[i] = 0;
+		return;
+	}
 	volatile uint64_t *d = (volatile uint64_t *)dst;
-	for (uint64_t i = 0; i < n / 8; i++)
+	uint64_t words = n / 8;
+	for (uint64_t i = 0; i < words; i++)
 		d[i] = 0;
+	if (n & 7ULL) {
+		volatile uint8_t *db = (volatile uint8_t *)(dst + words * 8);
+		for (uint64_t i = 0; i < (n & 7ULL); i++)
+			db[i] = 0;
+	}
 }
 
 static void copy_cstr(char *dst, const char *src, unsigned max_len)
@@ -125,6 +151,7 @@ struct adt_walk_ctx {
 	int do_patch_fb;
 	uint64_t fb_pa;
 	uint64_t fb_sz;
+	uint32_t fb_stride;
 	int fb_found;
 	int fb_patched;
 	uint64_t pram_base;
@@ -151,6 +178,8 @@ static int adt_walk_node(uintptr_t *cur, int depth, struct adt_walk_ctx *ctx)
 	uint32_t name_len = 0;
 	uintptr_t reg_val = 0;
 	uint32_t reg_len = 0;
+	uintptr_t stride_val = 0;
+	uint32_t stride_len = 0;
 
 	for (uint32_t i = 0; i < nprops; i++) {
 		if (off + 36 > ctx->end)
@@ -168,6 +197,9 @@ static int adt_walk_node(uintptr_t *cur, int depth, struct adt_walk_ctx *ctx)
 		} else if (adt_prop_eq(off, "reg")) {
 			reg_val = pval;
 			reg_len = plen;
+		} else if (adt_prop_eq(off, "stride")) {
+			stride_val = pval;
+			stride_len = plen;
 		}
 		off = pval + pad_len;
 	}
@@ -181,6 +213,8 @@ static int adt_walk_node(uintptr_t *cur, int depth, struct adt_walk_ctx *ctx)
 				r32[1] = (uint32_t)(ctx->fb_pa >> 32);
 				r32[2] = (uint32_t)ctx->fb_sz;
 				r32[3] = (uint32_t)(ctx->fb_sz >> 32);
+				if (stride_val && stride_len == 4 && ctx->fb_stride)
+					*(volatile uint32_t *)stride_val = ctx->fb_stride;
 				ctx->fb_patched++;
 			}
 		} else if (adt_val_eq(name_val, name_len, "pram")) {
@@ -234,7 +268,7 @@ int loader_has_payload(const struct eos_fdt_info *fi)
 }
 
 const char *loader_boot_eos(uintptr_t dtb_pa, const struct eos_fdt_info *fi,
-			    uintptr_t fb_pa, uint32_t fb_sz,
+			    uintptr_t fb_pa, uint32_t fb_sz, uint32_t fb_stride,
 			    struct loader_conflict *conflict)
 {
 	if (conflict) {
@@ -352,7 +386,8 @@ const char *loader_boot_eos(uintptr_t dtb_pa, const struct eos_fdt_info *fi,
 	}
 
 	/* 4. Verify no overlap with active LK splash framebuffer */
-	uint64_t real_fb_sz = fb_sz ? fb_sz : (uint64_t)(FB_STRIDE * FB_H);
+	uint32_t row_bytes = (fb_stride >= (uint32_t)(FB_W * 4)) ? fb_stride : (uint32_t)(FB_W * 4);
+	uint64_t real_fb_sz = fb_sz ? fb_sz : ((uint64_t)row_bytes * FB_H);
 	real_fb_sz = (real_fb_sz + 0xfffULL) & ~0xfffULL;
 	if (fb_pa && ranges_overlap(xnu_base, xnu_size, fb_pa, real_fb_sz)) {
 		set_conflict(conflict, "OVERLAPS FRAMEBUFFER", "videolfb",
@@ -394,6 +429,7 @@ const char *loader_boot_eos(uintptr_t dtb_pa, const struct eos_fdt_info *fi,
 		.do_patch_fb = 1,
 		.fb_pa = fb_pa,
 		.fb_sz = real_fb_sz,
+		.fb_stride = row_bytes,
 	};
 	uintptr_t adt_cur = adt_pa;
 	if (adt_walk_node(&adt_cur, 0, &patch_ctx) < 0 || patch_ctx.fb_patched == 0)
@@ -417,7 +453,7 @@ const char *loader_boot_eos(uintptr_t dtb_pa, const struct eos_fdt_info *fi,
 	ba->topOfKernelData = top;
 	ba->Video.v_baseAddr = fb_pa;
 	ba->Video.v_display = 1;
-	ba->Video.v_rowBytes = FB_STRIDE;
+	ba->Video.v_rowBytes = row_bytes;
 	ba->Video.v_width = FB_W;
 	ba->Video.v_height = FB_H;
 	ba->Video.v_depth = 32;

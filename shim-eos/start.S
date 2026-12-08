@@ -20,7 +20,10 @@ _head:
 	.globl _start
 _start:
 	msr	daifset, #0xf
-	mov	x19, x0			/* DTB pointer from ABL */
+	mov	x19, x0			/* DTB pointer from LK/ATF */
+	ic	iallu
+	dsb	sy
+	isb
 	msr	spsel, #1
 	adr	x1, _stack_top
 	mov	sp, x1
@@ -104,7 +107,8 @@ exc_common:
 	stp	x22, x23, [sp, #176]
 	stp	x24, x25, [sp, #192]
 	stp	x26, x27, [sp, #208]
-	str	x28, [sp, #224]
+	ldr	x0, [sp, #(30 * 8 + 8)]	/* saved x30 (LR) from vent macro */
+	stp	x28, x0, [sp, #224]
 	mov	x0, x29
 	mov	x1, sp
 	bl	exc_handler

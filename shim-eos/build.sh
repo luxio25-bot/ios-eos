@@ -70,12 +70,18 @@ pack_boot_img() {
 		python3 -c 'import os,struct,sys; f=open(sys.argv[1],"r+b"); f.seek(16); f.write(struct.pack("<Q", os.path.getsize(sys.argv[1])))' out/Image
 	fi
 
+	# MediaTek MT6768 lk.img (boot_linux_fdt @ 0x4c42374c) unconditionally runs
+	# decompress_kernel() (gzip magic 1f 8b 08) for 64-bit kernels (bootopt=64S3,...)
+	# and panics ("decompress kernel image fail!!!") on uncompressed ARM64 Image.
+	# Keep raw out/Image for QEMU -device loader tests and pass Image.gz to mkbootimg.
+	gzip -n -9 -c out/Image > out/Image.gz
+
 	# Official V14.0.8.0.TKUEUXM boot.img v2 layout
 	mkbootimg \
 		--header_version 2 \
 		--os_version 12.0.0 \
 		--os_patch_level 2023-12 \
-		--kernel out/Image \
+		--kernel out/Image.gz \
 		--ramdisk out/ramdisk.bin \
 		--dtb "$DTB" \
 		--pagesize 2048 \
@@ -88,7 +94,12 @@ pack_boot_img() {
 		--cmdline "bootopt=64S3,32N2,64N2 buildvariant=user" \
 		-o "$out_img"
 
-	ls -lh out/shim.elf out/Image "$out_img"
+	# Append 64 MiB sparse AVB0 (SHA256_RSA2048) + AVBf hash footer so unlocked
+	# A/B slot boot (boot_a / boot_b) passes libavb metadata validation without
+	# requiring vbmeta modification.
+	python3 "$TOOLS_DIR/avb_sign_boot.py" "$out_img"
+
+	ls -lh out/shim.elf out/Image out/Image.gz "$out_img"
 }
 
 if [ "${1:-}" = "--emmc" ]; then
