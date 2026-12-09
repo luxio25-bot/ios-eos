@@ -1,6 +1,6 @@
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -1022,7 +1022,9 @@
+@@ -1022,9 +1022,11 @@
  			continue;
  		}
  		fp = get_saved_state_fp(ss);
@@ -9,5 +9,8 @@
 +		    name, tn++, thread->state, thread->sched_pri, (uint64_t)thread->wait_event,
 +		    (uint64_t)(uintptr_t)thread->continuation,
  		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss));
- 		for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
+-		for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++		for (int i = 0; i < 6 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
  			uint64_t frame[2];
+ 			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+ 				break;
