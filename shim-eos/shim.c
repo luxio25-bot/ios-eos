@@ -29,6 +29,8 @@ static struct loader_conflict loader_err;
 static void mirror_pingpong_fb(const struct eos_fdt_info *fi, uintptr_t active_pa, uint32_t stride);
 static void mtk_disp_flush(const struct mtk_disp_state *ds);
 static const struct mtk_disp_state *exc_disp_ptr(void);
+static int mtk_voldown_reset_capable(const struct eos_fdt_info *fi);
+static void park_or_poll_voldown_reset(const struct eos_fdt_info *fi);
 
 void secondary_main(uint64_t idx)
 {
@@ -51,21 +53,30 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 		con_str("PANIC", "FIQ EXCEPTION");
 	else
 		con_str("PANIC", "SERROR EXCEPTION");
+	uint64_t el = (rsr("CurrentEL") >> 2) & 3;
 	con_hex2("SLOT/CPU", "slot=", (uint32_t)slot, "mpidr=", (uint32_t)rsr("mpidr_el1"));
 	con_str("STAGE", stage ? stage : "early");
-	con_hex("ESR_EL1", rsr("esr_el1"));
-	con_hex("ELR_EL1", rsr("elr_el1"));
-	con_hex("FAR_EL1", rsr("far_el1"));
-	con_hex("SPSR_EL1", rsr("spsr_el1"));
+	if (el == 2) {
+		con_hex("ESR_EL2", rsr("esr_el2"));
+		con_hex("ELR_EL2", rsr("elr_el2"));
+		con_hex("FAR_EL2", rsr("far_el2"));
+		con_hex("SPSR_EL2", rsr("spsr_el2"));
+	} else {
+		con_hex("ESR_EL1", rsr("esr_el1"));
+		con_hex("ELR_EL1", rsr("elr_el1"));
+		con_hex("FAR_EL1", rsr("far_el1"));
+		con_hex("SPSR_EL1", rsr("spsr_el1"));
+	}
 	con_hex("X0", regs[0]);
 	con_hex("X1", regs[1]);
 	con_hex("X30 (LR)", regs[29]);
 	con_skip();
-	con_str("HALT", "Hold Power ~10s to reboot");
+	con_str("HALT", mtk_voldown_reset_capable(&fdt_info) ?
+			"Press Vol- to reboot (or hold Power ~10s)" :
+			"Hold Power ~10s to reboot");
 	mirror_pingpong_fb(&fdt_info, (uintptr_t)con_fb, con_stride);
 	mtk_disp_flush(exc_disp_ptr());
-	for (;;)
-		__asm__ volatile("wfi");
+	park_or_poll_voldown_reset(&fdt_info);
 }
 
 static const char *decode_tgran16(uint32_t tg16)
@@ -197,7 +208,23 @@ static const struct mtk_disp_state *exc_disp_ptr(void)
 }
 
 #define MTK_WDT_MODE_ENABLE	0x00000001U
+#define MTK_WDT_MODE_EXTEN	0x00000004U
+#define MTK_WDT_MODE_IRQ	0x00000008U
+#define MTK_WDT_MODE_AUTO_RST	0x00000010U
+#define MTK_WDT_MODE_DUAL_MODE	0x00000040U
 #define MTK_WDT_MODE_KEY	0x22000000U
+#define MTK_WDT_RESTART_OFF	0x08U
+#define MTK_WDT_RESTART_KEY	0x1971U
+#define MTK_WDT_STA_OFF		0x0cU
+#define MTK_WDT_SWRST_OFF	0x14U
+#define MTK_WDT_SWRST_KEY	0x1209U
+#define MTK_WDT_NONRST2_OFF	0x24U
+#define MTK_WDT_LATCH_CTL2_OFF	0x48U
+#define MTK_WDT_LATCH_CTL2_DFD	0x00020000U
+#define MTK_WDT_LATCH_CTL2_KEY	0x95000000U
+
+#define MTK_KP_MEM1_OFF		0x04U
+#define MTK_KP_VOLDOWN_BIT	0x0001U	/* active-low: 0 = Vol- pressed */
 
 struct wdt_state {
 	int present;
@@ -445,6 +472,100 @@ static void mirror_pingpong_fb(const struct eos_fdt_info *fi, uintptr_t active_p
 		dst[i] = src[i];
 }
 
+static int mtk_voldown_reset_capable(const struct eos_fdt_info *fi)
+{
+	return fi && fi->valid &&
+	       fi->kp_base != 0 && fi->kp_size >= 8 && !(fi->kp_base & 3ULL) &&
+	       fi->toprgu_base != 0 && fi->toprgu_size >= 0x18 && !(fi->toprgu_base & 3ULL);
+}
+
+/*
+ * Clean software warm reset via MediaTek TopRGU (sequence verified from lk.img
+ * mtk_wdt_sw_reset @ 0x4c459f90..0x4c45a050): clear IRQ | AUTO_RESTART | DUAL_MODE
+ * in WDT_MODE before writing WDT_SWRST = 0x1209 so TopRGU asserts hardware reset
+ * immediately instead of raising a pre-reset mrdump IRQ.
+ */
+static void mtk_wdt_sw_reset(const struct eos_fdt_info *fi)
+{
+	if (!mtk_voldown_reset_capable(fi))
+		return;
+
+	uintptr_t b = (uintptr_t)fi->toprgu_base;
+	*(volatile uint32_t *)(b + MTK_WDT_RESTART_OFF) = MTK_WDT_RESTART_KEY;
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	uint32_t mode = *(volatile const uint32_t *)b;
+	mode &= ~(MTK_WDT_MODE_ENABLE | MTK_WDT_MODE_IRQ |
+		  MTK_WDT_MODE_AUTO_RST | MTK_WDT_MODE_DUAL_MODE);
+	mode |= MTK_WDT_MODE_EXTEN | MTK_WDT_MODE_KEY;
+	*(volatile uint32_t *)b = mode;
+
+	if (fi->toprgu_size >= 0x4c) {
+		uint32_t nr2 = *(volatile const uint32_t *)(b + MTK_WDT_NONRST2_OFF);
+		*(volatile uint32_t *)(b + MTK_WDT_NONRST2_OFF) = nr2 & ~0x2000U;
+		if (*(volatile const uint32_t *)(b + MTK_WDT_STA_OFF) == 0) {
+			uint32_t lc2 = *(volatile const uint32_t *)(b + MTK_WDT_LATCH_CTL2_OFF);
+			*(volatile uint32_t *)(b + MTK_WDT_LATCH_CTL2_OFF) =
+				(lc2 & ~MTK_WDT_LATCH_CTL2_DFD) | MTK_WDT_LATCH_CTL2_KEY;
+		}
+	}
+
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	*(volatile uint32_t *)(b + MTK_WDT_SWRST_OFF) = MTK_WDT_SWRST_KEY;
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+
+	for (;;)
+		__asm__ volatile("wfi");
+}
+
+/*
+ * On real MediaTek hardware (both mediatek,kp and mediatek,toprgu in FDT), wait
+ * for Volume Down to be released (>= 20 ms) and then poll for a debounced press
+ * (>= 30 ms) to trigger an immediate warm reboot via TopRGU WDT_SWRST.
+ * On QEMU (neither node present), parks purely in WFI with zero MMIO accesses.
+ */
+static void park_or_poll_voldown_reset(const struct eos_fdt_info *fi)
+{
+	if (!mtk_voldown_reset_capable(fi)) {
+		for (;;)
+			__asm__ volatile("wfi");
+	}
+
+	uint64_t hz = rsr("cntfrq_el0");
+	if (hz < 1000000ULL || hz > 1000000000ULL)
+		hz = 13000000ULL;
+	uint64_t release_ticks = (hz * 20ULL) / 1000ULL;	/* 20 ms release guard */
+	uint64_t press_ticks = (hz * 30ULL) / 1000ULL;		/* 30 ms press debounce */
+	volatile const uint16_t *kp_mem1 =
+		(volatile const uint16_t *)((uintptr_t)fi->kp_base + MTK_KP_MEM1_OFF);
+
+	/* 1. Require Vol- to be observed released first so held boot keys don't auto-reboot */
+	uint64_t t0 = rsr("cntpct_el0");
+	for (;;) {
+		uint16_t v = *kp_mem1;
+		uint64_t now = rsr("cntpct_el0");
+		if (!(v & MTK_KP_VOLDOWN_BIT))
+			t0 = now;
+		else if (now - t0 >= release_ticks)
+			break;
+	}
+
+	/* 2. Wait for a fresh 30 ms debounced Vol- press (bit 0 == 0, active-low) */
+	t0 = rsr("cntpct_el0");
+	for (;;) {
+		uint16_t v = *kp_mem1;
+		uint64_t now = rsr("cntpct_el0");
+		if (v & MTK_KP_VOLDOWN_BIT) {
+			t0 = now;
+		} else if (now - t0 >= press_ticks) {
+			con_str_color("REBOOT", "Vol- pressed -> TopRGU WDT_SWRST (0x1209)...", GREEN);
+			mirror_pingpong_fb(fi, (uintptr_t)con_fb, con_stride);
+			mtk_disp_flush(&disp_state);
+			mtk_wdt_sw_reset(fi);
+		}
+	}
+}
+
 static void mtk_disp_flush(const struct mtk_disp_state *ds)
 {
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -619,17 +740,24 @@ void shim_main(uint64_t dtb)
 		con_range("FRAMEBUFFER", fb_pa, fb_sz, CYAN);
 		con_skip();
 		con_str_color("SAFETY", "0 BYTES WRITTEN TO TARGET RAM (EMI MPU SAFE)", GREEN);
-		con_str_color("STATUS", "PARKED IN WFI (Hold Power ~10s to reboot)", YELLOW);
+		con_str_color("STATUS",
+			      mtk_voldown_reset_capable(&fdt_info) ?
+			      "Press Vol- to reboot (or hold Power ~10s)" :
+			      "PARKED IN WFI (Hold Power ~10s to reboot)",
+			      YELLOW);
 		mirror_pingpong_fb(&fdt_info, fb_pa, fb_stride);
 		mtk_disp_flush(&disp_state);
 	} else {
 		con_str("MODE", "DIAGNOSTIC ONLY (no SWEETXNU payload)");
-		con_str_color("STATUS", "PARKED IN WFI (Hold Power ~10s to reboot)", YELLOW);
+		con_str_color("STATUS",
+			      mtk_voldown_reset_capable(&fdt_info) ?
+			      "Press Vol- to reboot (or hold Power ~10s)" :
+			      "PARKED IN WFI (Hold Power ~10s to reboot)",
+			      YELLOW);
 		mirror_pingpong_fb(&fdt_info, fb_pa, fb_stride);
 		mtk_disp_flush(&disp_state);
 	}
 
 	stage = "parked";
-	for (;;)
-		__asm__ volatile("wfi");
+	park_or_poll_voldown_reset(&fdt_info);
 }

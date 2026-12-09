@@ -48,6 +48,8 @@ struct eos_fdt_info {
 	uint64_t ovl0_2l_size;
 	uint64_t dsi0_base;
 	uint64_t dsi0_size;
+	uint64_t kp_base;
+	uint64_t kp_size;
 	int n_mem;
 	struct mem_range mem[MAX_MEM_RANGES];
 	int n_rsv;

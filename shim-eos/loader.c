@@ -57,8 +57,9 @@ _Static_assert(__builtin_offsetof(struct boot_args, CommandLine) == 108, "boot_a
 _Static_assert(sizeof(struct boot_args) == 736, "boot_args layout");
 
 extern char _head[], _end[];
+extern void drop_el2_to_el1_and_jump(uint64_t entry_pa, uint64_t boot_args_pa);
 
-typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
+#define rsr(r) ({ uint64_t _v; __asm__ volatile("mrs %0, " r : "=r"(_v)); _v; })
 
 static void copy64(uintptr_t dst, uintptr_t src, uint64_t n)
 {
@@ -464,11 +465,14 @@ const char *loader_boot_eos(uintptr_t dtb_pa, const struct eos_fdt_info *fi,
 	ba->memSizeActual = p->mem_size;
 
 	uintptr_t entry_pa = (uintptr_t)(p->entry_va + pa_of_va_base);
+	uint64_t cur_el = (rsr("CurrentEL") >> 2) & 3;
 	con_hex2("BOOT_ARGS", "pa=", (uint32_t)ba_pa, "top=", (uint32_t)top);
 	con_hex("XNU ENTRY PA", entry_pa);
-	con_str_color("STATUS", "JUMPING TO XNU EOS-4K...", GREEN);
+	con_str_color("STATUS",
+		      (cur_el == 2) ? "EL2->EL1 ERET TO XNU EOS-4K..." :
+				      "EL1 JUMPING TO XNU EOS-4K...",
+		      GREEN);
 
-	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
-	((xnu_entry_t)entry_pa)(ba_pa);
+	drop_el2_to_el1_and_jump(entry_pa, ba_pa);
 	return "xnu returned";
 }

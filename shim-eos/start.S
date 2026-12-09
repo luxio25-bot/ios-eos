@@ -28,7 +28,11 @@ _start:
 	adr	x1, _stack_top
 	mov	sp, x1
 	adr	x1, vectors
-	msr	vbar_el1, x1
+	mrs	x2, CurrentEL
+	cmp	x2, #(2 << 2)
+	b.ne	0f
+	msr	vbar_el2, x1
+0:	msr	vbar_el1, x1
 	isb
 	/* zero .bss */
 	adr	x1, _bss_start
@@ -52,11 +56,98 @@ secondary_entry:
 	add	x1, x1, #0x1000
 	mov	sp, x1
 	adr	x1, vectors
-	msr	vbar_el1, x1
+	mrs	x2, CurrentEL
+	cmp	x2, #(2 << 2)
+	b.ne	0f
+	msr	vbar_el2, x1
+0:	msr	vbar_el1, x1
 	isb
 	bl	secondary_main
 4:	wfe
 	b	4b
+
+/*
+ * Jump to XNU physical entry point in AArch64 EL1h (MMU/caches off, DAIF masked).
+ *   x0 = entry_pa
+ *   x1 = boot_args_pa
+ *
+ * MediaTek MT6768 ATF hands off to LK's 64-bit kernel at EL2 (CurrentEL == 2),
+ * whereas XNU's _start_first_cpu expects EL1h (configuring SCTLR_EL1/TTBR*_EL1).
+ * If entered at EL2, configure clean EL2 pass-through (AArch64 EL1, 13 MHz timer,
+ * VPIDR/VMPIDR, FP/SIMD, GICv3 ICC_SRE_EL2, SCTLR_EL1) and ERET to EL1h; if
+ * already at EL1 (e.g. QEMU virt without virtualization=on), branch directly.
+ */
+	.globl drop_el2_to_el1_and_jump
+drop_el2_to_el1_and_jump:
+	msr	daifset, #0xf
+	mrs	x2, CurrentEL
+	cmp	x2, #(2 << 2)
+	b.ne	.Ljump_el1
+
+	/* EL1 execution state = AArch64, Stage-2 off, no EL2 traps */
+	mov	x2, #(1 << 31)
+	msr	hcr_el2, x2
+
+	/* Permit EL1/EL0 access to 13 MHz physical counter & timer; zero virtual offset */
+	mrs	x2, cnthctl_el2
+	orr	x2, x2, #3		/* EL1PCEN | EL1PCTEN */
+	msr	cnthctl_el2, x2
+	msr	cntvoff_el2, xzr
+
+	/* Mirror hardware MIDR_EL1 (0x411FD050) and MPIDR_EL1 (0x81000000) into EL1 reads */
+	mrs	x2, midr_el1
+	msr	vpidr_el2, x2
+	mrs	x2, mpidr_el1
+	msr	vmpidr_el2, x2
+
+	/* Disable FP/SIMD, system-register, PMU/debug, and Stage-2 traps to EL2 */
+	mov	x2, #0x33ff
+	msr	cptr_el2, x2
+	msr	hstr_el2, xzr
+	msr	mdcr_el2, xzr
+	msr	vttbr_el2, xzr
+
+	/* Permit EL1 access to GICv3 CPU interface sysregs (ICC_SRE_EL1, etc.) when present */
+	mrs	x2, id_aa64pfr0_el1
+	ubfx	x2, x2, #24, #4
+	cbz	x2, 1f
+	mrs	x2, s3_4_c12_c9_5	/* ICC_SRE_EL2 */
+	orr	x2, x2, #1		/* SRE (bit 0) */
+	orr	x2, x2, #8		/* Enable (bit 3) */
+	msr	s3_4_c12_c9_5, x2
+	isb
+1:
+	/* Known Armv8 SCTLR_EL1 reset state: RES1 bits set, MMU/D-cache/I-cache off, LE */
+	mov	x2, #0x0800
+	movk	x2, #0x30d0, lsl #16	/* 0x30d00800 */
+	msr	sctlr_el1, x2
+
+	dsb	sy
+	ic	iallu
+	dsb	sy
+	isb
+
+	mov	x2, #0x3c5		/* EL1h (SP_EL1), DAIF masked */
+	msr	spsr_el2, x2
+	msr	elr_el2, x0
+	mov	x0, x1
+	mov	x1, xzr
+	mov	x2, xzr
+	mov	x3, xzr
+	isb
+	eret
+
+.Ljump_el1:
+	dsb	sy
+	ic	iallu
+	dsb	sy
+	isb
+	mov	x16, x0
+	mov	x0, x1
+	mov	x1, xzr
+	mov	x2, xzr
+	mov	x3, xzr
+	br	x16
 
 /*
  * Exception vectors. Each slot stashes x29/x30, loads its slot number

@@ -279,6 +279,9 @@ void fdt_scan_eos(uintptr_t fdt, struct eos_fdt_info *info)
 					} else if (d2_mmio_kind == 5) {
 						info->dsi0_base = d2_reg_base;
 						info->dsi0_size = d2_reg_size;
+					} else if (d2_mmio_kind == 6) {
+						info->kp_base = d2_reg_base;
+						info->kp_size = d2_reg_size;
 					}
 				}
 				in_chosen = 0;
@@ -388,6 +391,8 @@ void fdt_scan_eos(uintptr_t fdt, struct eos_fdt_info *info)
 						d2_mmio_kind = 4;
 					else if (strlist_contains(val, len, "mediatek,dsi0"))
 						d2_mmio_kind = 5;
+					else if (strlist_contains(val, len, "mediatek,kp"))
+						d2_mmio_kind = 6;
 				} else if (streq(pname, "reg")) {
 					uint32_t stride = (root_ac + root_sc) * 4;
 					if (stride && len >= stride) {
