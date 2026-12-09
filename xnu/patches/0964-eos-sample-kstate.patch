@@ -1,0 +1,13 @@
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1022,7 +1022,9 @@
+ 			continue;
+ 		}
+ 		fp = get_saved_state_fp(ss);
+-		n = snprintf(line, sizeof(line), "SMP %s t%d pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
++		n = snprintf(line, sizeof(line), "SMP %s t%d st 0x%x pri %d wev 0x%llx cont 0x%llx pc 0x%llx lr 0x%llx sp 0x%llx bt",
++		    name, tn++, thread->state, thread->sched_pri, (uint64_t)thread->wait_event,
++		    (uint64_t)(uintptr_t)thread->continuation,
+ 		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss));
+ 		for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
+ 			uint64_t frame[2];
