@@ -1,0 +1,37 @@
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1010,6 +1010,10 @@
+ 		vm_shared_region_deallocate(sr);
+ 	}
+ 	printf("SMP %s[%d] slide 0x%llx mh 0x%llx\n", name, pid, slide, task->mach_header_vm_address);
++	{
++		extern void sweet_dump_workq(const char *name, int pid);
++		sweet_dump_workq(name, pid);
++	}
+ 
+ 	task_lock(task);
+ 	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+--- a/bsd/pthread/pthread_workqueue.c
++++ b/bsd/pthread/pthread_workqueue.c
+@@ -4783,3 +4783,21 @@
+ 	thread_deallocate_daemon_register_queue(&workq_deallocate_queue,
+ 	    workq_deallocate_queue_invoke);
+ }
++
++void sweet_dump_workq(const char *name, int pid);
++void
++sweet_dump_workq(const char *name, int pid)
++{
++	proc_t p = proc_find(pid);
++	if (p == NULL) {
++		return;
++	}
++	struct workqueue *wq = proc_get_wqptr(p);
++	if (wq != NULL) {
++		printf("SMP %s wq n=%u idle=%u req=%u fulf=%u flags=0x%x constr=%u creat=%d\n",
++		    name, wq->wq_nthreads, wq->wq_thidlecount, wq->wq_reqcount,
++		    wq->wq_fulfilled, os_atomic_load(&wq->wq_flags, relaxed),
++		    wq->wq_constrained_threads_scheduled, wq->wq_creator != NULL);
++	}
++	proc_rele(p);
++}
