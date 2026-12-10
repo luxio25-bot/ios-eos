@@ -1,0 +1,82 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -782,13 +782,15 @@
+ #define MTK_SPI_RX_DATA   0x14u
+ #define MTK_SPI_CMD       0x18u
+ #define MTK_SPI_STATUS0   0x1cu
+-#define MTK_SPI_PAD_SEL   0x24u
+-#define MTK_SPI_CFG2      0x28u
++#define MTK_SPI_STATUS1   0x20u
++#define MTK_SPI_PAD_SEL   0x28u
++#define MTK_SPI_CFG2      0x2cu
+ 
+ #define SPI_CMD_ACT       (1u << 0)
+ #define SPI_CMD_RST       (1u << 2)
+ #define SPI_CMD_TXMSBF    (1u << 12)
+ #define SPI_CMD_RXMSBF    (1u << 13)
++#define SPI_CMD_FINISH_IE (1u << 16)
+ 
+ static vm_offset_t eos_gpio_base;
+ static vm_offset_t eos_spi0_base;
+@@ -822,15 +824,16 @@
+ static int
+ eos_spi_xfer_words(uint32_t pad_sel, const uint32_t *tx, uint32_t *rx, unsigned nwords, unsigned nbytes)
+ {
+-        uint32_t cmd_base = SPI_CMD_TXMSBF | SPI_CMD_RXMSBF;
++        uint32_t cmd_base = SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_FINISH_IE;
+ 
+         eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, SPI_CMD_RST);
+         eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, 0u);
+         (void)eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS0);
++        (void)eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS1);
+ 
+         eos_mmio_wr(eos_spi0_base, MTK_SPI_PAD_SEL, pad_sel & 7u);
+         eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG0, 0x00100010u);
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG2, 0x00200020u);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG2, 0x00100010u);
+         eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG1, ((nbytes - 1u) << 16) | 0x10u);
+ 
+         for (unsigned i = 0; i < nwords; i++) {
+@@ -838,7 +841,7 @@
+         }
+         eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, cmd_base | SPI_CMD_ACT);
+ 
+-        for (unsigned i = 0; i < 100000u; i++) {
++        for (unsigned i = 0; i < 200000u; i++) {
+                 if (eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS0) & 1u) {
+                         for (unsigned w = 0; w < nwords; w++) {
+                                 rx[w] = eos_mmio_rd(eos_spi0_base, MTK_SPI_RX_DATA);
+@@ -846,8 +849,9 @@
+                         return 0;
+                 }
+         }
+-        for (unsigned w = 0; w < nwords; w++) {
+-                rx[w] = 0xdeadbeefu;
++        rx[0] = eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS0);
++        if (nwords > 1u) {
++                rx[1] = eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS1);
+         }
+         return -1;
+ }
+@@ -890,16 +894,16 @@
+                 rn1 = eos_spi_xfer_words(1u, tx_nvt, n1, 2u, 8u);
+ 
+                 /* FocalTech FT8722: read chip ID reg 0xA3 */
+-                uint32_t tx_ft[2] = { 0x0001c0a3u, 0x00000000u };
+-                rf0 = eos_spi_xfer_words(0u, tx_ft, f0, 2u, 6u);
+-                rf1 = eos_spi_xfer_words(1u, tx_ft, f1, 2u, 6u);
++                uint32_t tx_ft[2] = { 0x0200c0a3u, 0x00000000u };
++                rf0 = eos_spi_xfer_words(0u, tx_ft, f0, 2u, 8u);
++                rf1 = eos_spi_xfer_words(1u, tx_ft, f1, 2u, 8u);
+         }
+ 
+-        printf("EOS TOUCH ID2: n0=%d:%#x/%#x n1=%d:%#x/%#x f0=%d:%#x/%#x f1=%d:%#x/%#x\n",
++        printf("EOS TOUCH ID3: n0=%d:%#x/%#x n1=%d:%#x/%#x f0=%d:%#x/%#x f1=%d:%#x/%#x\n",
+             rn0, n0[0], n0[1], rn1, n1[0], n1[1], rf0, f0[0], f0[1], rf1, f1[0], f1[1]);
+ 
+         if (diag == 1) {
+-                panic("EOS TOUCH ID2: n0=%d:%#x/%#x n1=%d:%#x/%#x f0=%d:%#x f1=%d:%#x",
++                panic("EOS TOUCH ID3: n0=%d:%#x/%#x n1=%d:%#x/%#x f0=%d:%#x f1=%d:%#x",
+                     rn0, n0[0], n0[1], rn1, n1[0], n1[1], rf0, f0[1], rf1, f1[1]);
+         }
+ 
