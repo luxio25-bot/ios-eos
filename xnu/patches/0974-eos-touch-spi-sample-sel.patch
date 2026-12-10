@@ -1,0 +1,11 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -793,7 +793,7 @@
+ #define SPI_CMD_RXMSBF     (1u << 12)
+ #define SPI_CMD_TXMSBF     (1u << 13)
+ #define SPI_CMD_FINISH_IE  (1u << 16)
+-#define SPI_CMD_SAMPLE_SEL (1u << 22)
++#define SPI_CMD_SAMPLE_SEL (1u << 6)
+ 
+ /* Novatek NT36672C (NT36675_memory_map, hw_crc=2) */
+ #define NVT_SWRST_N8_ADDR       0x3F0FEu
