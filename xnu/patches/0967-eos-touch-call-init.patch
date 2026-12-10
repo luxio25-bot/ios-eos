@@ -1,0 +1,11 @@
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1007,6 +1007,8 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	{
+ 		extern void eos_keys_init(void);
+ 		eos_keys_init();
++		extern void sweet_touch_init(void);
++		sweet_touch_init();
+ 	}
+ #endif
+ 
