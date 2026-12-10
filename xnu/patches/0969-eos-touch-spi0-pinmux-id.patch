@@ -1,0 +1,176 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -767,26 +767,33 @@
+ 	}
+ }
+ #else /* EOS */
+-#define EOS_TOPCK_PA      0x10000000u
+-#define EOS_INFRA_PA      0x10001000u
+ #define EOS_GPIO_PA       0x10005000u
+ #define EOS_SPI0_PA       0x1100a000u
+ #define EOS_PIN_IRQ       1u
+ #define EOS_PIN_RST       92u
+ 
+-/* MT6768 SPI registers */
++/* MT6768 GPIO offsets (0x10005000) */
++#define MTK_GPIO_DIR2     0x020u
++#define MTK_GPIO_DOUT2    0x120u
++#define MTK_GPIO_DIN0     0x200u
++#define MTK_GPIO_MODE3    0x330u /* GPIO 24..31 (SPI0: GPIO 25,26,27,28 -> mode 2) */
++
++/* MT6765/MT6768 SPI registers (0x1100a000) */
+ #define MTK_SPI_CFG0      0x00u
+ #define MTK_SPI_CFG1      0x04u
+-#define MTK_SPI_TX_DATA   0x0cu
+-#define MTK_SPI_RX_DATA   0x10u
++#define MTK_SPI_TX_DATA   0x10u
++#define MTK_SPI_RX_DATA   0x14u
+ #define MTK_SPI_CMD       0x18u
+ #define MTK_SPI_STATUS0   0x1cu
+ #define MTK_SPI_STATUS1   0x20u
+-#define MTK_SPI_CFG2      0x24u
+ #define MTK_SPI_PAD_SEL   0x2cu
++#define MTK_SPI_CFG2      0x30u
++
++#define SPI_CMD_ACT       (1u << 0)
++#define SPI_CMD_RST       (1u << 2)
++#define SPI_CMD_TXMSBF    (1u << 11)
++#define SPI_CMD_RXMSBF    (1u << 12)
+ 
+-static vm_offset_t eos_topck_base;
+-static vm_offset_t eos_infra_base;
+ static vm_offset_t eos_gpio_base;
+ static vm_offset_t eos_spi0_base;
+ static bool eos_touch_started;
+@@ -817,30 +824,35 @@
+ }
+ 
+ static int
+-eos_spi_xfer4(uint32_t pad_sel, uint32_t tx_word, uint32_t *rx_word)
++eos_spi_xfer_words(uint32_t pad_sel, const uint32_t *tx, uint32_t *rx, unsigned nwords, unsigned nbytes)
+ {
+-        uint32_t cmd_base = (1u << 14) | (1u << 15); /* RXMSBF | TXMSBF, mode 0, FIFO */
++        uint32_t cmd_base = SPI_CMD_TXMSBF | SPI_CMD_RXMSBF;
+ 
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, (1u << 2)); /* soft reset */
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, SPI_CMD_RST);
+         eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, 0u);
+         (void)eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS0);
+ 
+         eos_mmio_wr(eos_spi0_base, MTK_SPI_PAD_SEL, pad_sel & 7u);
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG0, 0x000f000fu);
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG2, 0x00100010u);
+-        /* packet_len = 4 (encoded as 3 in bits 25:16), packet_loop = 1 (0 in bits 15:8), cs_idle = 0x0f */
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG1, (3u << 16) | 0x0fu);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG0, 0x00100010u);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG2, 0x00200020u);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG1, ((nbytes - 1u) << 16) | 0x10u);
+ 
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_TX_DATA, tx_word);
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, cmd_base | 1u); /* CMD_ACT */
++        for (unsigned i = 0; i < nwords; i++) {
++                eos_mmio_wr(eos_spi0_base, MTK_SPI_TX_DATA, tx[i]);
++        }
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, cmd_base | SPI_CMD_ACT);
+ 
+-        for (unsigned i = 0; i < 50000u; i++) {
++        for (unsigned i = 0; i < 100000u; i++) {
+                 if (eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS0) & 1u) {
+-                        *rx_word = eos_mmio_rd(eos_spi0_base, MTK_SPI_RX_DATA);
++                        for (unsigned w = 0; w < nwords; w++) {
++                                rx[w] = eos_mmio_rd(eos_spi0_base, MTK_SPI_RX_DATA);
++                        }
+                         return 0;
+                 }
+         }
+-        *rx_word = 0xdeadbeefu;
++        for (unsigned w = 0; w < nwords; w++) {
++                rx[w] = 0xdeadbeefu;
++        }
+         return -1;
+ }
+ 
+@@ -850,49 +862,50 @@
+         int diag = 0;
+         (void)PE_parse_boot_argn("sweettouchdiag", &diag, sizeof(diag));
+ 
+-        eos_topck_base = ml_io_map(EOS_TOPCK_PA, 0x1000u);
+-        eos_infra_base = ml_io_map(EOS_INFRA_PA, 0x1000u);
+-        eos_gpio_base  = ml_io_map(EOS_GPIO_PA,  0x1000u);
+-        eos_spi0_base  = ml_io_map(EOS_SPI0_PA,  0x1000u);
+-
+-        uint32_t cg1_before = eos_infra_base ? eos_mmio_rd(eos_infra_base, 0x94u) : 0u;
+-        uint32_t clk3_before = eos_topck_base ? eos_mmio_rd(eos_topck_base, 0x70u) : 0u;
++        eos_gpio_base = ml_io_map(EOS_GPIO_PA, 0x1000u);
++        eos_spi0_base = ml_io_map(EOS_SPI0_PA, 0x1000u);
+ 
+-        /* Ungate SPI0 in INFRACFG_AO (SW_CG1_CLR bit 1) and TOPCKGEN (CLK_CFG_3_CLR bit 31) */
+-        if (eos_infra_base) {
+-                eos_mmio_wr(eos_infra_base, 0x8cu, (1u << 1));
++        uint32_t m3_before = 0u, m3_after = 0u, din0_after = 0u;
++        if (eos_gpio_base) {
++                m3_before = eos_mmio_rd(eos_gpio_base, MTK_GPIO_MODE3);
++                /* Set GPIO 25, 26, 27, 28 (nibbles 1..4 of MODE3) to mode 2 (SPI0) */
++                eos_mmio_wr(eos_gpio_base, MTK_GPIO_MODE3 + 8u, 0x000ffff0u);
++                eos_mmio_wr(eos_gpio_base, MTK_GPIO_MODE3 + 4u, 0x00022220u);
++                m3_after = eos_mmio_rd(eos_gpio_base, MTK_GPIO_MODE3);
++
++                /* Hardware reset pulse on GPIO 92 (bit 28 of bank 2) */
++                eos_mmio_wr(eos_gpio_base, MTK_GPIO_DIR2 + 4u, (1u << 28));
++                eos_mmio_wr(eos_gpio_base, MTK_GPIO_DOUT2 + 8u, (1u << 28));
++                eos_sleep_ms(10);
++                eos_mmio_wr(eos_gpio_base, MTK_GPIO_DOUT2 + 4u, (1u << 28));
++                eos_sleep_ms(50);
++                din0_after = eos_mmio_rd(eos_gpio_base, MTK_GPIO_DIN0);
+         }
+-        if (eos_topck_base && (clk3_before & (1u << 31))) {
+-                eos_mmio_wr(eos_topck_base, 0x78u, (1u << 31));
+-                eos_mmio_wr(eos_topck_base, 0x04u, (1u << 15));
+-        }
+-
+-        uint32_t cg1_after = eos_infra_base ? eos_mmio_rd(eos_infra_base, 0x94u) : 0u;
+-        uint32_t clk3_after = eos_topck_base ? eos_mmio_rd(eos_topck_base, 0x70u) : 0u;
+ 
+-        uint32_t st1 = 0u, r00_rb = 0u, nvt_rx = 0u, ft_rx = 0u;
++        uint32_t nvt_rx[2] = {0u, 0u};
++        uint32_t ft_rx[2]  = {0u, 0u};
+         int nvt_rc = -2, ft_rc = -2;
+ 
+         if (eos_spi0_base) {
+-                eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG0, 0x000f000fu);
+-                r00_rb = eos_mmio_rd(eos_spi0_base, MTK_SPI_CFG0);
+-                st1 = eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS1);
+-
+-                /* Novatek CS0 probe: set page 0x1F600 (0xFF 0x01 0xF6 0x00) then read 0x80 */
+-                uint32_t dummy = 0u;
+-                (void)eos_spi_xfer4(0u, 0x00f601ffu, &dummy);
+-                nvt_rc = eos_spi_xfer4(0u, 0x00000080u, &nvt_rx);
+-
+-                /* FocalTech CS1 probe: read chip ID cmd 0x90 */
+-                ft_rc = eos_spi_xfer4(1u, 0x00000090u, &ft_rx);
++                /* Novatek NT36672C (CS0): set page 0x1F600 -> [0xFF, 0x03, 0xEC, 0x00], then read 0x80 */
++                uint32_t tx_page = 0x00ec03ffu;
++                uint32_t rx_tmp = 0u;
++                (void)eos_spi_xfer_words(0u, &tx_page, &rx_tmp, 1u, 3u);
++
++                uint32_t tx_rd[2] = { 0x00000080u, 0x00000000u };
++                nvt_rc = eos_spi_xfer_words(0u, tx_rd, nvt_rx, 2u, 8u);
++
++                /* FocalTech FT8722 (CS1): read chip ID reg 0xA3 -> [0xA3, 0xC0, 0x01, 0x00, 0x00, 0x00] */
++                uint32_t tx_ft[2] = { 0x0001c0a3u, 0x00000000u };
++                ft_rc = eos_spi_xfer_words(1u, tx_ft, ft_rx, 2u, 6u);
+         }
+ 
+-        printf("SWEET TOUCH EOS: cg1=%#x->%#x clk3=%#x->%#x r00=%#x st1=%#x nvt=%d/%#x ft=%d/%#x\n",
+-            cg1_before, cg1_after, clk3_before, clk3_after, r00_rb, st1, nvt_rc, nvt_rx, ft_rc, ft_rx);
++        printf("EOS TOUCH ID: m3=%#x->%#x din0=%#x nvt=%d/%#x:%#x ft=%d/%#x:%#x\n",
++            m3_before, m3_after, din0_after, nvt_rc, nvt_rx[0], nvt_rx[1], ft_rc, ft_rx[0], ft_rx[1]);
+ 
+         if (diag == 1) {
+-                panic("EOS TOUCH SPI0: cg1=%#x->%#x clk3=%#x->%#x r00=%#x st1=%#x nvt=%d:%#x ft=%d:%#x",
+-                    cg1_before, cg1_after, clk3_before, clk3_after, r00_rb, st1, nvt_rc, nvt_rx, ft_rc, ft_rx);
++                panic("EOS TOUCH ID: m3=%#x->%#x din0=%#x nvt=%d:%#x/%#x ft=%d:%#x/%#x",
++                    m3_before, m3_after, din0_after, nvt_rc, nvt_rx[0], nvt_rx[1], ft_rc, ft_rx[0], ft_rx[1]);
+         }
+ 
+         for (;;) {
