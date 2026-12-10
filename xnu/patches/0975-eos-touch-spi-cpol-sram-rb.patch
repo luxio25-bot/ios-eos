@@ -1,0 +1,118 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -790,6 +790,7 @@
+ #define SPI_CMD_ACT        (1u << 0)
+ #define SPI_CMD_RST        (1u << 2)
+ #define SPI_CMD_CPHA       (1u << 8)
++#define SPI_CMD_CPOL       (1u << 9)
+ #define SPI_CMD_RXMSBF     (1u << 12)
+ #define SPI_CMD_TXMSBF     (1u << 13)
+ #define SPI_CMD_FINISH_IE  (1u << 16)
+@@ -1108,13 +1109,19 @@
+ eos_touch_thread(void *arg __unused, wait_result_t w __unused)
+ {
+         int diag = 0;
+-        const uint32_t modes[4] = {
++        const uint32_t modes[8] = {
+                 0u,
+                 SPI_CMD_SAMPLE_SEL,
+                 SPI_CMD_CPHA,
+-                SPI_CMD_CPHA | SPI_CMD_SAMPLE_SEL
++                SPI_CMD_CPHA | SPI_CMD_SAMPLE_SEL,
++                SPI_CMD_CPOL,
++                SPI_CMD_CPOL | SPI_CMD_SAMPLE_SEL,
++                SPI_CMD_CPOL | SPI_CMD_CPHA,
++                SPI_CMD_CPOL | SPI_CMD_CPHA | SPI_CMD_SAMPLE_SEL
+         };
+         uint8_t id[6] = {0};
++        uint8_t b0[8] = {0};
++        uint8_t rb[8] = {0};
+         uint32_t best_mode = 0xFFFFFFFFu;
+         DTEntry entry;
+         const uint8_t *fw_data = NULL;
+@@ -1140,26 +1147,27 @@
+         }
+ 
+         if (eos_spi0_base) {
+-                /* Auto-align SPI0 sampling mode against Novatek NT36672C ID (0C xx xx 72 66 03) */
+-                for (unsigned m = 0; m < 4u; m++) {
++                for (unsigned m = 0; m < 8u; m++) {
+                         uint8_t probe[6] = {0};
+                         eos_spi_cmd_extra = modes[m];
+                         (void)nvt_write_addr(NVT_SWRST_N8_ADDR, 0xAAu);
+                         eos_sleep_ms(5);
+                         (void)nvt_write_addr(NVT_SPI_RD_FAST_ADDR, 0x00u);
+                         (void)nvt_set_page(0x1F600u);
+-                        if (nvt_spi_read(0x4Eu, probe, 6u) == 0 &&
+-                            probe[0] == 0x0Cu && probe[3] == 0x72u &&
+-                            probe[4] == 0x66u && probe[5] == 0x03u) {
+-                                best_mode = modes[m];
+-                                for (unsigned i = 0; i < 6u; i++) {
+-                                        id[i] = probe[i];
++                        if (nvt_spi_read(0x4Eu, probe, 6u) == 0) {
++                                b0[m] = probe[0];
++                                if (probe[0] == 0x0Cu && probe[3] == 0x72u &&
++                                    probe[4] == 0x66u && probe[5] == 0x03u) {
++                                        best_mode = modes[m];
++                                        for (unsigned i = 0; i < 6u; i++) {
++                                                id[i] = probe[i];
++                                        }
++                                        break;
+                                 }
+-                                break;
+-                        }
+-                        if (m == 0u) {
+-                                for (unsigned i = 0; i < 6u; i++) {
+-                                        id[i] = probe[i];
++                                if (m == 0u) {
++                                        for (unsigned i = 0; i < 6u; i++) {
++                                                id[i] = probe[i];
++                                        }
+                                 }
+                         }
+                 }
+@@ -1167,6 +1175,16 @@
+                         eos_spi_cmd_extra = 0u;
+                 }
+ 
++                /* 8-byte SRAM write/readback test at 0x00000 */
++                const uint8_t pat[8] = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u };
++                (void)nvt_write_addr(NVT_SWRST_N8_ADDR, 0x69u);
++                eos_sleep_ms(5);
++                (void)nvt_write_addr(NVT_SPI_RD_FAST_ADDR, 0x00u);
++                (void)nvt_set_page(0x00000u);
++                (void)nvt_spi_write(0x00000u, pat, 8u);
++                (void)nvt_set_page(0x00000u);
++                (void)nvt_spi_read(0x00000u, rb, 8u);
++
+                 if (SecureDTLookupEntry(NULL, "/eos-touch", &entry) == kSuccess) {
+                         (void)SecureDTGetProperty(entry, "firmware",
+                             (void const **)&fw_data, &fw_size);
+@@ -1177,19 +1195,22 @@
+                 }
+         }
+ 
+-        printf("EOS TOUCH FW: mode=%#x id=%02x%02x%02x%02x fw=%u rc=%d rst=%#x crc=%#x ilm=%#x dlm=%#x\n",
+-            best_mode, id[0], id[3], id[4], id[5], fw_size, fw_rc, rst, crc_st, r_ilm, r_dlm);
++        printf("EOS TOUCH FW2: m=%#x id=%02x%02x%02x%02x b0=%02x%02x%02x%02x/%02x%02x%02x%02x rb=%08x/%08x rc=%d rst=%#x crc=%#x\n",
++            best_mode, id[0], id[3], id[4], id[5],
++            b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7],
++            eos_le32(rb), eos_le32(rb + 4), fw_rc, rst, crc_st);
+ 
+         if (diag == 1) {
+-                panic("EOS TOUCH FW: mode=%#x id=%02x%02x%02x%02x fw=%u rc=%d rst=%#x crc=%#x ilm=%#x dlm=%#x",
+-                    best_mode, id[0], id[3], id[4], id[5], fw_size, fw_rc, rst, crc_st, r_ilm, r_dlm);
++                panic("EOS TOUCH FW2: m=%#x id=%02x%02x%02x%02x b0=%02x%02x%02x%02x/%02x%02x%02x%02x rb=%08x/%08x rc=%d rst=%#x crc=%#x",
++                    best_mode, id[0], id[3], id[4], id[5],
++                    b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7],
++                    eos_le32(rb), eos_le32(rb + 4), fw_rc, rst, crc_st);
+         }
+ 
+         for (;;) {
+                 eos_sleep_ms(20);
+         }
+ }
+-
+ void
+ sweet_touch_init(void)
+ {
