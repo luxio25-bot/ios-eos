@@ -1,0 +1,145 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -767,13 +767,28 @@
+ 	}
+ }
+ #else /* EOS */
+-#define EOS_SPI0_PA       0x1100a000u
++#define EOS_TOPCK_PA      0x10000000u
++#define EOS_INFRA_PA      0x10001000u
+ #define EOS_GPIO_PA       0x10005000u
++#define EOS_SPI0_PA       0x1100a000u
+ #define EOS_PIN_IRQ       1u
+ #define EOS_PIN_RST       92u
+ 
+-static vm_offset_t eos_spi0_base;
++/* MT6768 SPI registers */
++#define MTK_SPI_CFG0      0x00u
++#define MTK_SPI_CFG1      0x04u
++#define MTK_SPI_TX_DATA   0x0cu
++#define MTK_SPI_RX_DATA   0x10u
++#define MTK_SPI_CMD       0x18u
++#define MTK_SPI_STATUS0   0x1cu
++#define MTK_SPI_STATUS1   0x20u
++#define MTK_SPI_CFG2      0x24u
++#define MTK_SPI_PAD_SEL   0x2cu
++
++static vm_offset_t eos_topck_base;
++static vm_offset_t eos_infra_base;
+ static vm_offset_t eos_gpio_base;
++static vm_offset_t eos_spi0_base;
+ static bool eos_touch_started;
+ 
+ static uint32_t
+@@ -785,6 +800,14 @@
+ }
+ 
+ static void
++eos_mmio_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++        __asm__ volatile("dmb oshst" ::: "memory");
++        *(volatile uint32_t *)(base + off) = val;
++        __asm__ volatile("dmb osh" ::: "memory");
++}
++
++static void
+ eos_sleep_ms(unsigned ms)
+ {
+         uint64_t deadline;
+@@ -793,28 +816,83 @@
+         thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++static int
++eos_spi_xfer4(uint32_t pad_sel, uint32_t tx_word, uint32_t *rx_word)
++{
++        uint32_t cmd_base = (1u << 14) | (1u << 15); /* RXMSBF | TXMSBF, mode 0, FIFO */
++
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, (1u << 2)); /* soft reset */
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, 0u);
++        (void)eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS0);
++
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_PAD_SEL, pad_sel & 7u);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG0, 0x000f000fu);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG2, 0x00100010u);
++        /* packet_len = 4 (encoded as 3 in bits 25:16), packet_loop = 1 (0 in bits 15:8), cs_idle = 0x0f */
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG1, (3u << 16) | 0x0fu);
++
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_TX_DATA, tx_word);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, cmd_base | 1u); /* CMD_ACT */
++
++        for (unsigned i = 0; i < 50000u; i++) {
++                if (eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS0) & 1u) {
++                        *rx_word = eos_mmio_rd(eos_spi0_base, MTK_SPI_RX_DATA);
++                        return 0;
++                }
++        }
++        *rx_word = 0xdeadbeefu;
++        return -1;
++}
++
+ static void
+ eos_touch_thread(void *arg __unused, wait_result_t w __unused)
+ {
+         int diag = 0;
+         (void)PE_parse_boot_argn("sweettouchdiag", &diag, sizeof(diag));
+ 
+-        eos_gpio_base = ml_io_map(EOS_GPIO_PA, 0x1000u);
+-        eos_spi0_base = ml_io_map(EOS_SPI0_PA, 0x1000u);
++        eos_topck_base = ml_io_map(EOS_TOPCK_PA, 0x1000u);
++        eos_infra_base = ml_io_map(EOS_INFRA_PA, 0x1000u);
++        eos_gpio_base  = ml_io_map(EOS_GPIO_PA,  0x1000u);
++        eos_spi0_base  = ml_io_map(EOS_SPI0_PA,  0x1000u);
++
++        uint32_t cg1_before = eos_infra_base ? eos_mmio_rd(eos_infra_base, 0x94u) : 0u;
++        uint32_t clk3_before = eos_topck_base ? eos_mmio_rd(eos_topck_base, 0x70u) : 0u;
++
++        /* Ungate SPI0 in INFRACFG_AO (SW_CG1_CLR bit 1) and TOPCKGEN (CLK_CFG_3_CLR bit 31) */
++        if (eos_infra_base) {
++                eos_mmio_wr(eos_infra_base, 0x8cu, (1u << 1));
++        }
++        if (eos_topck_base && (clk3_before & (1u << 31))) {
++                eos_mmio_wr(eos_topck_base, 0x78u, (1u << 31));
++                eos_mmio_wr(eos_topck_base, 0x04u, (1u << 15));
++        }
++
++        uint32_t cg1_after = eos_infra_base ? eos_mmio_rd(eos_infra_base, 0x94u) : 0u;
++        uint32_t clk3_after = eos_topck_base ? eos_mmio_rd(eos_topck_base, 0x70u) : 0u;
++
++        uint32_t st1 = 0u, r00_rb = 0u, nvt_rx = 0u, ft_rx = 0u;
++        int nvt_rc = -2, ft_rc = -2;
++
++        if (eos_spi0_base) {
++                eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG0, 0x000f000fu);
++                r00_rb = eos_mmio_rd(eos_spi0_base, MTK_SPI_CFG0);
++                st1 = eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS1);
++
++                /* Novatek CS0 probe: set page 0x1F600 (0xFF 0x01 0xF6 0x00) then read 0x80 */
++                uint32_t dummy = 0u;
++                (void)eos_spi_xfer4(0u, 0x00f601ffu, &dummy);
++                nvt_rc = eos_spi_xfer4(0u, 0x00000080u, &nvt_rx);
++
++                /* FocalTech CS1 probe: read chip ID cmd 0x90 */
++                ft_rc = eos_spi_xfer4(1u, 0x00000090u, &ft_rx);
++        }
+ 
+-        uint32_t gpio_din0  = eos_gpio_base ? eos_mmio_rd(eos_gpio_base, 0x200u) : 0u;
+-        uint32_t gpio_dout2 = eos_gpio_base ? eos_mmio_rd(eos_gpio_base, 0x120u) : 0u;
+-        uint32_t spi_r00    = eos_spi0_base ? eos_mmio_rd(eos_spi0_base, 0x00u)  : 0u;
+-        uint32_t spi_r18    = eos_spi0_base ? eos_mmio_rd(eos_spi0_base, 0x18u)  : 0u;
+-
+-        printf("SWEET TOUCH EOS: gpio=%#lx (din0=%#x irq=%u dout2=%#x rst=%u) spi0=%#lx (r00=%#x r18=%#x)\n",
+-            (unsigned long)eos_gpio_base, gpio_din0, (gpio_din0 >> EOS_PIN_IRQ) & 1u,
+-            gpio_dout2, (gpio_dout2 >> (EOS_PIN_RST % 32u)) & 1u,
+-            (unsigned long)eos_spi0_base, spi_r00, spi_r18);
++        printf("SWEET TOUCH EOS: cg1=%#x->%#x clk3=%#x->%#x r00=%#x st1=%#x nvt=%d/%#x ft=%d/%#x\n",
++            cg1_before, cg1_after, clk3_before, clk3_after, r00_rb, st1, nvt_rc, nvt_rx, ft_rc, ft_rx);
+ 
+         if (diag == 1) {
+-                panic("SWEET TOUCH EOS diag: din0=%#x dout2=%#x spi0_r00=%#x spi0_r18=%#x",
+-                    gpio_din0, gpio_dout2, spi_r00, spi_r18);
++                panic("EOS TOUCH SPI0: cg1=%#x->%#x clk3=%#x->%#x r00=%#x st1=%#x nvt=%d:%#x ft=%d:%#x",
++                    cg1_before, cg1_after, clk3_before, clk3_after, r00_rb, st1, nvt_rc, nvt_rx, ft_rc, ft_rx);
+         }
+ 
+         for (;;) {
