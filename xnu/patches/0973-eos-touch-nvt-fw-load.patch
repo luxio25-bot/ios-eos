@@ -1,0 +1,458 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -16,6 +16,7 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /* Mach MIG declaration is not included by BSD's exported thread.h. */
+@@ -773,7 +774,7 @@
+ /* MT6768 GPIO offsets (0x10005000) */
+ #define MTK_GPIO_DIR2     0x020u
+ #define MTK_GPIO_DOUT2    0x120u
+-#define MTK_GPIO_MODE3    0x330u /* GPIO 24..31 (SPI0: GPIO 25,26,27,28 -> mode 2) */
++#define MTK_GPIO_MODE3    0x330u
+ 
+ /* MT6765/MT6768 SPI registers (0x1100a000) */
+ #define MTK_SPI_CFG0      0x00u
+@@ -786,14 +787,35 @@
+ #define MTK_SPI_PAD_SEL   0x28u
+ #define MTK_SPI_CFG2      0x2cu
+ 
+-#define SPI_CMD_ACT       (1u << 0)
+-#define SPI_CMD_RST       (1u << 2)
+-#define SPI_CMD_TXMSBF    (1u << 12)
+-#define SPI_CMD_RXMSBF    (1u << 13)
+-#define SPI_CMD_FINISH_IE (1u << 16)
++#define SPI_CMD_ACT        (1u << 0)
++#define SPI_CMD_RST        (1u << 2)
++#define SPI_CMD_CPHA       (1u << 8)
++#define SPI_CMD_RXMSBF     (1u << 12)
++#define SPI_CMD_TXMSBF     (1u << 13)
++#define SPI_CMD_FINISH_IE  (1u << 16)
++#define SPI_CMD_SAMPLE_SEL (1u << 22)
++
++/* Novatek NT36672C (NT36675_memory_map, hw_crc=2) */
++#define NVT_SWRST_N8_ADDR       0x3F0FEu
++#define NVT_SPI_RD_FAST_ADDR    0x3F310u
++#define NVT_EVENT_BUF_ADDR      0x22D00u
++#define NVT_BOOT_RDY_ADDR       0x3F10Du
++#define NVT_ILM_DES_ADDR        0x3F128u
++#define NVT_ILM_LENGTH_ADDR     0x3F118u
++#define NVT_G_ILM_CRC_ADDR      0x3F100u
++#define NVT_R_ILM_CRC_ADDR      0x3F120u
++#define NVT_DLM_DES_ADDR        0x3F12Cu
++#define NVT_DLM_LENGTH_ADDR     0x3F130u
++#define NVT_G_DLM_CRC_ADDR      0x3F104u
++#define NVT_R_DLM_CRC_ADDR      0x3F124u
++#define NVT_BLD_CRC_EN_ADDR     0x3F30Eu
++#define NVT_BLD_ILM_DLM_CRC     0x3F133u
++#define NVT_EVENT_HOST_CMD      0x50u
++#define NVT_EVENT_RESET_COMP    0x60u
+ 
+ static vm_offset_t eos_gpio_base;
+ static vm_offset_t eos_spi0_base;
++static uint32_t eos_spi_cmd_extra;
+ static bool eos_touch_started;
+ 
+ static uint32_t
+@@ -821,56 +843,295 @@
+         thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++static uint32_t
++eos_le32(const uint8_t *p)
++{
++        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++               ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
+ static int
+-eos_spi_xfer_words(uint32_t pad_sel, const uint32_t *tx, uint32_t *rx, unsigned nwords, unsigned nbytes)
++eos_spi_xfer_bytes(const uint8_t *tx, uint8_t *rx, unsigned nbytes)
+ {
+-        uint32_t cmd_base = SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_FINISH_IE;
++        uint32_t txw[8] = {0};
++        uint32_t rxw[8] = {0};
++        unsigned nwords = (nbytes + 3u) / 4u;
++        uint32_t cmd = SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | SPI_CMD_FINISH_IE | eos_spi_cmd_extra;
++
++        if (nbytes == 0u || nbytes > 32u) {
++                return -1;
++        }
++        for (unsigned i = 0; i < nbytes; i++) {
++                txw[i / 4u] |= ((uint32_t)tx[i]) << ((i & 3u) * 8u);
++        }
+ 
+         eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, SPI_CMD_RST);
+         eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, 0u);
+         (void)eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS0);
+         (void)eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS1);
+ 
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_PAD_SEL, pad_sel & 7u);
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG0, 0x00100010u);
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG2, 0x00100010u);
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG1, ((nbytes - 1u) << 16) | 0x10u);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_PAD_SEL, 1u);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG0, 0x00080008u);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG2, 0x00080008u);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CFG1, ((nbytes - 1u) << 16) | 0x08u);
+ 
+-        for (unsigned i = 0; i < nwords; i++) {
+-                eos_mmio_wr(eos_spi0_base, MTK_SPI_TX_DATA, tx[i]);
++        for (unsigned w = 0; w < nwords; w++) {
++                eos_mmio_wr(eos_spi0_base, MTK_SPI_TX_DATA, txw[w]);
+         }
+-        eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, cmd_base | SPI_CMD_ACT);
++        eos_mmio_wr(eos_spi0_base, MTK_SPI_CMD, cmd | SPI_CMD_ACT);
+ 
+         for (unsigned i = 0; i < 200000u; i++) {
+                 if (eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS0) & 1u) {
+                         for (unsigned w = 0; w < nwords; w++) {
+-                                rx[w] = eos_mmio_rd(eos_spi0_base, MTK_SPI_RX_DATA);
++                                rxw[w] = eos_mmio_rd(eos_spi0_base, MTK_SPI_RX_DATA);
++                        }
++                        if (rx != NULL) {
++                                for (unsigned b = 0; b < nbytes; b++) {
++                                        rx[b] = (uint8_t)((rxw[b / 4u] >> ((b & 3u) * 8u)) & 0xFFu);
++                                }
+                         }
+                         return 0;
+                 }
+         }
+-        rx[0] = eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS0);
+-        if (nwords > 1u) {
+-                rx[1] = eos_mmio_rd(eos_spi0_base, MTK_SPI_STATUS1);
+-        }
+         return -1;
+ }
+ 
++static int
++nvt_set_page(uint32_t addr)
++{
++        uint8_t buf[3];
++        buf[0] = 0xFFu;
++        buf[1] = (uint8_t)((addr >> 15) & 0xFFu);
++        buf[2] = (uint8_t)((addr >> 7) & 0xFFu);
++        return eos_spi_xfer_bytes(buf, NULL, 3u);
++}
++
++static int
++nvt_spi_read(uint32_t reg_addr, uint8_t *out, unsigned len)
++{
++        uint8_t tx[32] = {0};
++        uint8_t rx[32] = {0};
++        int rc;
++
++        if (len == 0u || len > 24u) {
++                return -1;
++        }
++        tx[0] = (uint8_t)(reg_addr & 0x7Fu);
++        rc = eos_spi_xfer_bytes(tx, rx, len + 2u);
++        if (rc == 0) {
++                for (unsigned i = 0; i < len; i++) {
++                        out[i] = rx[i + 2u];
++                }
++        }
++        return rc;
++}
++
++static int
++nvt_spi_write(uint32_t reg_addr, const uint8_t *in, unsigned len)
++{
++        uint8_t tx[32];
++
++        if (len == 0u || len > 24u) {
++                return -1;
++        }
++        tx[0] = (uint8_t)((reg_addr & 0x7Fu) | 0x80u);
++        for (unsigned i = 0; i < len; i++) {
++                tx[i + 1u] = in[i];
++        }
++        return eos_spi_xfer_bytes(tx, NULL, len + 1u);
++}
++
++static int
++nvt_write_addr(uint32_t addr, uint8_t val)
++{
++        if (nvt_set_page(addr) != 0) {
++                return -1;
++        }
++        return nvt_spi_write(addr, &val, 1u);
++}
++
++static int
++nvt_write_sram(const uint8_t *fw, uint32_t sram_addr, uint32_t size, uint32_t bin_addr)
++{
++        uint32_t cur_page = 0xFFFFFFFFu;
++
++        while (size > 0u) {
++                uint32_t page = sram_addr >> 7;
++                uint32_t page_rem = 128u - (sram_addr & 0x7Fu);
++                uint32_t chunk = size < 16u ? size : 16u;
++                if (chunk > page_rem) {
++                        chunk = page_rem;
++                }
++                if (page != cur_page) {
++                        if (nvt_set_page(sram_addr) != 0) {
++                                return -1;
++                        }
++                        cur_page = page;
++                }
++                if (nvt_spi_write(sram_addr, fw + bin_addr, chunk) != 0) {
++                        return -1;
++                }
++                sram_addr += chunk;
++                bin_addr += chunk;
++                size -= chunk;
++        }
++        return 0;
++}
++
++static void
++nvt_set_bld_crc_bank(uint32_t des_addr, uint32_t sram_addr,
++    uint32_t len_addr, uint32_t size, uint32_t crc_addr, uint32_t crc)
++{
++        uint8_t b[4];
++
++        (void)nvt_set_page(des_addr);
++        b[0] = (uint8_t)(sram_addr & 0xFFu);
++        b[1] = (uint8_t)((sram_addr >> 8) & 0xFFu);
++        b[2] = (uint8_t)((sram_addr >> 16) & 0xFFu);
++        (void)nvt_spi_write(des_addr, b, 3u);
++
++        (void)nvt_set_page(len_addr);
++        b[0] = (uint8_t)(size & 0xFFu);
++        b[1] = (uint8_t)((size >> 8) & 0xFFu);
++        b[2] = (uint8_t)((size >> 16) & 0x01u);
++        (void)nvt_spi_write(len_addr, b, 3u);
++
++        (void)nvt_set_page(crc_addr);
++        b[0] = (uint8_t)(crc & 0xFFu);
++        b[1] = (uint8_t)((crc >> 8) & 0xFFu);
++        b[2] = (uint8_t)((crc >> 16) & 0xFFu);
++        b[3] = (uint8_t)((crc >> 24) & 0xFFu);
++        (void)nvt_spi_write(crc_addr, b, 4u);
++}
++
++static int
++nvt_download_firmware(const uint8_t *fw, uint32_t fw_size,
++    uint8_t *out_rst, uint8_t *out_crc_st, uint32_t *out_r_ilm, uint32_t *out_r_dlm)
++{
++        uint32_t ilm_bin, ilm_sram, ilm_sz, ilm_crc;
++        uint32_t dlm_bin, dlm_sram, dlm_sz, dlm_crc;
++        uint8_t val = 0u, b4[4] = {0};
++
++        if (fw == NULL || fw_size < 0x200u) {
++                return -10;
++        }
++
++        ilm_bin  = eos_le32(fw + 0x00u);
++        ilm_sram = eos_le32(fw + 0x04u);
++        ilm_sz   = eos_le32(fw + 0x08u);
++        dlm_bin  = eos_le32(fw + 0x0Cu);
++        dlm_sram = eos_le32(fw + 0x10u);
++        dlm_sz   = eos_le32(fw + 0x14u);
++        ilm_crc  = eos_le32(fw + 0x18u);
++        dlm_crc  = eos_le32(fw + 0x1Cu);
++
++        if (ilm_bin + ilm_sz + 1u > fw_size || dlm_bin + dlm_sz + 1u > fw_size) {
++                return -11;
++        }
++
++        /* Bootloader reset + disable SPI_RD_FAST */
++        (void)nvt_write_addr(NVT_SWRST_N8_ADDR, 0x69u);
++        eos_sleep_ms(5);
++        (void)nvt_write_addr(NVT_SPI_RD_FAST_ADDR, 0x00u);
++
++        /* Write ILM and DLM to SRAM */
++        if (ilm_sz > 0u && nvt_write_sram(fw, ilm_sram, ilm_sz + 1u, ilm_bin) != 0) {
++                return -12;
++        }
++        if (dlm_sz > 0u && nvt_write_sram(fw, dlm_sram, dlm_sz + 1u, dlm_bin) != 0) {
++                return -13;
++        }
++
++        /* Write optional info sections at 0x30..0xB0 */
++        for (unsigned k = 0; k < 6u; k++) {
++                uint32_t off = 0x30u + k * 0x10u;
++                uint32_t s_sram = eos_le32(fw + off);
++                uint32_t s_sz   = eos_le32(fw + off + 4u);
++                uint32_t s_bin  = eos_le32(fw + off + 8u);
++                if (s_sram == 0u || s_sram == 0xFFFFFFFFu) {
++                        break;
++                }
++                if (s_sz > 0u && s_bin + s_sz + 1u <= fw_size) {
++                        if (nvt_write_sram(fw, s_sram, s_sz + 1u, s_bin) != 0) {
++                                return -14;
++                        }
++                }
++        }
++
++        /* Program hardware BLD CRC registers */
++        nvt_set_bld_crc_bank(NVT_ILM_DES_ADDR, ilm_sram, NVT_ILM_LENGTH_ADDR, ilm_sz, NVT_G_ILM_CRC_ADDR, ilm_crc);
++        nvt_set_bld_crc_bank(NVT_DLM_DES_ADDR, dlm_sram, NVT_DLM_LENGTH_ADDR, dlm_sz, NVT_G_DLM_CRC_ADDR, dlm_crc);
++
++        /* Enable BLD CRC */
++        (void)nvt_set_page(NVT_BLD_CRC_EN_ADDR);
++        (void)nvt_spi_read(NVT_BLD_CRC_EN_ADDR, &val, 1u);
++        val |= 0x80u;
++        (void)nvt_spi_write(NVT_BLD_CRC_EN_ADDR, &val, 1u);
++
++        /* Clear reset status + enable FW CRC */
++        (void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++        val = 0x00u;
++        (void)nvt_spi_write(NVT_EVENT_RESET_COMP, &val, 1u);
++        val = 0xAEu;
++        (void)nvt_spi_write(NVT_EVENT_HOST_CMD, &val, 1u);
++
++        /* Boot Ready */
++        (void)nvt_write_addr(NVT_BOOT_RDY_ADDR, 0x01u);
++        eos_sleep_ms(5);
++
++        /* Poll RESET_COMPLETE (0x22D60) for 0xA0..0xAF */
++        *out_rst = 0u;
++        for (unsigned retry = 0; retry < 50u; retry++) {
++                (void)nvt_set_page(NVT_EVENT_BUF_ADDR);
++                (void)nvt_spi_read(NVT_EVENT_RESET_COMP, &val, 1u);
++                *out_rst = val;
++                if (val >= 0xA0u && val <= 0xAFu) {
++                        break;
++                }
++                eos_sleep_ms(10);
++        }
++
++        /* Read back BLD CRC status & computed checksums */
++        (void)nvt_set_page(NVT_BLD_ILM_DLM_CRC);
++        (void)nvt_spi_read(NVT_BLD_ILM_DLM_CRC, out_crc_st, 1u);
++        (void)nvt_set_page(NVT_R_ILM_CRC_ADDR);
++        (void)nvt_spi_read(NVT_R_ILM_CRC_ADDR, b4, 4u);
++        *out_r_ilm = eos_le32(b4);
++        (void)nvt_set_page(NVT_R_DLM_CRC_ADDR);
++        (void)nvt_spi_read(NVT_R_DLM_CRC_ADDR, b4, 4u);
++        *out_r_dlm = eos_le32(b4);
++
++        return (*out_rst >= 0xA0u && *out_rst <= 0xAFu) ? 0 : -15;
++}
++
+ static void
+ eos_touch_thread(void *arg __unused, wait_result_t w __unused)
+ {
+         int diag = 0;
++        const uint32_t modes[4] = {
++                0u,
++                SPI_CMD_SAMPLE_SEL,
++                SPI_CMD_CPHA,
++                SPI_CMD_CPHA | SPI_CMD_SAMPLE_SEL
++        };
++        uint8_t id[6] = {0};
++        uint32_t best_mode = 0xFFFFFFFFu;
++        DTEntry entry;
++        const uint8_t *fw_data = NULL;
++        unsigned int fw_size = 0u;
++        int fw_rc = -99;
++        uint8_t rst = 0u, crc_st = 0u;
++        uint32_t r_ilm = 0u, r_dlm = 0u;
++
+         (void)PE_parse_boot_argn("sweettouchdiag", &diag, sizeof(diag));
+ 
+         eos_gpio_base = ml_io_map(EOS_GPIO_PA, 0x1000u);
+         eos_spi0_base = ml_io_map(EOS_SPI0_PA, 0x1000u);
+ 
+         if (eos_gpio_base) {
+-                /* Ensure GPIO 25..28 = mode 2 (SPI0) */
+                 eos_mmio_wr(eos_gpio_base, MTK_GPIO_MODE3 + 8u, 0x000ffff0u);
+                 eos_mmio_wr(eos_gpio_base, MTK_GPIO_MODE3 + 4u, 0x00022220u);
+ 
+-                /* Hardware reset pulse on GPIO 92 (bit 28 of bank 2) */
+                 eos_mmio_wr(eos_gpio_base, MTK_GPIO_DIR2 + 4u, (1u << 28));
+                 eos_mmio_wr(eos_gpio_base, MTK_GPIO_DOUT2 + 8u, (1u << 28));
+                 eos_sleep_ms(10);
+@@ -878,46 +1139,57 @@
+                 eos_sleep_ms(50);
+         }
+ 
+-        uint32_t pre[2] = {0u, 0u}, post[2] = {0u, 0u}, ft[2] = {0u, 0u};
+-        int rpre = -2, rpost = -2, rft = -2;
+-
+         if (eos_spi0_base) {
+-                uint32_t rx_tmp = 0u;
+-
+-                /* 1. Novatek NT36672C on pad_sel=1 (before sw_reset_idle):
+-                 *    set page 0x1F600 [0xFF, 0x03, 0xEC], READ 0x4E (bit7=0) + dummy + 6 bytes */
+-                uint32_t tx_pg_id = 0x00ec03ffu;
+-                uint32_t tx_rd_id[2] = { 0x0000004eu, 0x00000000u };
+-                (void)eos_spi_xfer_words(1u, &tx_pg_id, &rx_tmp, 1u, 3u);
+-                rpre = eos_spi_xfer_words(1u, tx_rd_id, pre, 2u, 8u);
+-
+-                /* 2. Novatek sw_reset_idle: write 0xAA to 0x3F0FE (page 0x07,0xE1; reg 0x7E|0x80=0xFE) */
+-                uint32_t tx_pg_rst = 0x00e107ffu;
+-                uint32_t tx_swrst  = 0x0000aafeu;
+-                (void)eos_spi_xfer_words(1u, &tx_pg_rst, &rx_tmp, 1u, 3u);
+-                (void)eos_spi_xfer_words(1u, &tx_swrst, &rx_tmp, 1u, 2u);
+-                eos_sleep_ms(10);
+-
+-                (void)eos_spi_xfer_words(1u, &tx_pg_id, &rx_tmp, 1u, 3u);
+-                rpost = eos_spi_xfer_words(1u, tx_rd_id, post, 2u, 8u);
++                /* Auto-align SPI0 sampling mode against Novatek NT36672C ID (0C xx xx 72 66 03) */
++                for (unsigned m = 0; m < 4u; m++) {
++                        uint8_t probe[6] = {0};
++                        eos_spi_cmd_extra = modes[m];
++                        (void)nvt_write_addr(NVT_SWRST_N8_ADDR, 0xAAu);
++                        eos_sleep_ms(5);
++                        (void)nvt_write_addr(NVT_SPI_RD_FAST_ADDR, 0x00u);
++                        (void)nvt_set_page(0x1F600u);
++                        if (nvt_spi_read(0x4Eu, probe, 6u) == 0 &&
++                            probe[0] == 0x0Cu && probe[3] == 0x72u &&
++                            probe[4] == 0x66u && probe[5] == 0x03u) {
++                                best_mode = modes[m];
++                                for (unsigned i = 0; i < 6u; i++) {
++                                        id[i] = probe[i];
++                                }
++                                break;
++                        }
++                        if (m == 0u) {
++                                for (unsigned i = 0; i < 6u; i++) {
++                                        id[i] = probe[i];
++                                }
++                        }
++                }
++                if (best_mode == 0xFFFFFFFFu) {
++                        eos_spi_cmd_extra = 0u;
++                }
+ 
+-                /* 3. FocalTech FT8722 fallback on pad_sel=1: read reg 0xA3 */
+-                uint32_t tx_ft[2] = { 0x0200c0a3u, 0x00000000u };
+-                rft = eos_spi_xfer_words(1u, tx_ft, ft, 2u, 8u);
++                if (SecureDTLookupEntry(NULL, "/eos-touch", &entry) == kSuccess) {
++                        (void)SecureDTGetProperty(entry, "firmware",
++                            (void const **)&fw_data, &fw_size);
++                }
++                if (fw_data != NULL && fw_size > 0u) {
++                        fw_rc = nvt_download_firmware(fw_data, fw_size,
++                            &rst, &crc_st, &r_ilm, &r_dlm);
++                }
+         }
+ 
+-        printf("EOS TOUCH ID4: pre=%d:%#x/%#x post=%d:%#x/%#x ft=%d:%#x/%#x\n",
+-            rpre, pre[0], pre[1], rpost, post[0], post[1], rft, ft[0], ft[1]);
++        printf("EOS TOUCH FW: mode=%#x id=%02x%02x%02x%02x fw=%u rc=%d rst=%#x crc=%#x ilm=%#x dlm=%#x\n",
++            best_mode, id[0], id[3], id[4], id[5], fw_size, fw_rc, rst, crc_st, r_ilm, r_dlm);
+ 
+         if (diag == 1) {
+-                panic("EOS TOUCH ID4: pre=%d:%#x/%#x post=%d:%#x/%#x ft=%d:%#x/%#x",
+-                    rpre, pre[0], pre[1], rpost, post[0], post[1], rft, ft[0], ft[1]);
++                panic("EOS TOUCH FW: mode=%#x id=%02x%02x%02x%02x fw=%u rc=%d rst=%#x crc=%#x ilm=%#x dlm=%#x",
++                    best_mode, id[0], id[3], id[4], id[5], fw_size, fw_rc, rst, crc_st, r_ilm, r_dlm);
+         }
+ 
+         for (;;) {
+                 eos_sleep_ms(20);
+         }
+ }
++
+ void
+ sweet_touch_init(void)
+ {

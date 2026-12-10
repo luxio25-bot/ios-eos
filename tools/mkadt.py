@@ -34,7 +34,7 @@ MID_MEM_SIZE = int(os.environ.get("MIDSIZE", "0x1c0000000"), 16)
 # - Leaves 64 MiB below 0x100000000 and the entire 0x100000000..0x140000000 upper GiB
 #   untouched for LK top-down mblock allocations (e.g. mblock-15-framebuffer).
 EOS_PHYS_BASE = 0xc0000000
-EOS_MEM_SIZE = 0x3c000000  # 960 MiB (959 MiB dram-size + 1 MiB /pram)
+EOS_MEM_SIZE = 0x70000000  # 960 MiB (959 MiB dram-size + 1 MiB /pram)
 EOS_GICD, EOS_GICD_SIZE = 0x0c000000, 0x40000
 EOS_GICR, EOS_GICR_SIZE = 0x0c040000, 0x200000
 EOS_FB, EOS_FB_SIZE = 0x7e605000, 0x017e8000
@@ -149,6 +149,7 @@ def build(seed=None, target='topaz', qemu=False, highmem=False, native=False,
         ('boot-manifest-hash', BOOT_MANIFEST_HASH),
         ('crypto-hash-method', cstr('sha2-384')),
         ('display-scale', u32(3)),
+        ('mac-address-wifi0', bytes([0x02, 0x00, 0x5e, 0x77, 0xee, 0x02])),
         ('unique-chip-id', struct.pack('<Q', ecid)),
         ('chip-id', u32(0x8015)),
         ('certificate-production-status', u32(0)),
@@ -182,7 +183,7 @@ def build(seed=None, target='topaz', qemu=False, highmem=False, native=False,
                 ('reg', u32(mpidr)),
                 ('cpu-id', u32(core)),
                 ('cluster-id', u32(0)),
-                ('cluster-type', u32(0)),
+                ('cluster-type', u32(ord('E'))),
                 ('die-cluster-id', u32(0)),
                 ('cluster-core-id', u32(core)),
                 ('l2-cache-id', u32(core)),
@@ -301,6 +302,13 @@ def build(seed=None, target='topaz', qemu=False, highmem=False, native=False,
             ('compatible', cstr('mediatek,mt6768-keys')),
             ('reg', u64(EOS_KP, EOS_KP_SIZE, EOS_PWRAP, EOS_PWRAP_SIZE)),
         ]))
+        fw_path = os.environ.get('EOS_TOUCH_FW') or os.path.expanduser('~/ios-eos/work/touch-fw/nt36672c_tm_01_ts_fw.bin')
+        if os.path.isfile(fw_path):
+            storage_nodes.append(node('eos-touch', [
+                ph(),
+                ('compatible', cstr('novatek,nt36672c')),
+                ('firmware', open(fw_path, 'rb').read()),
+            ]))
     elif not is_eos and not is_qemu:
         storage_nodes.append(ufs)
 
