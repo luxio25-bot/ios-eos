@@ -1,0 +1,101 @@
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -769,13 +769,10 @@
+ #else /* EOS */
+ #define EOS_GPIO_PA       0x10005000u
+ #define EOS_SPI0_PA       0x1100a000u
+-#define EOS_PIN_IRQ       1u
+-#define EOS_PIN_RST       92u
+ 
+ /* MT6768 GPIO offsets (0x10005000) */
+ #define MTK_GPIO_DIR2     0x020u
+ #define MTK_GPIO_DOUT2    0x120u
+-#define MTK_GPIO_DIN0     0x200u
+ #define MTK_GPIO_MODE3    0x330u /* GPIO 24..31 (SPI0: GPIO 25,26,27,28 -> mode 2) */
+ 
+ /* MT6765/MT6768 SPI registers (0x1100a000) */
+@@ -785,14 +782,13 @@
+ #define MTK_SPI_RX_DATA   0x14u
+ #define MTK_SPI_CMD       0x18u
+ #define MTK_SPI_STATUS0   0x1cu
+-#define MTK_SPI_STATUS1   0x20u
+-#define MTK_SPI_PAD_SEL   0x2cu
+-#define MTK_SPI_CFG2      0x30u
++#define MTK_SPI_PAD_SEL   0x24u
++#define MTK_SPI_CFG2      0x28u
+ 
+ #define SPI_CMD_ACT       (1u << 0)
+ #define SPI_CMD_RST       (1u << 2)
+-#define SPI_CMD_TXMSBF    (1u << 11)
+-#define SPI_CMD_RXMSBF    (1u << 12)
++#define SPI_CMD_TXMSBF    (1u << 12)
++#define SPI_CMD_RXMSBF    (1u << 13)
+ 
+ static vm_offset_t eos_gpio_base;
+ static vm_offset_t eos_spi0_base;
+@@ -865,13 +861,10 @@
+         eos_gpio_base = ml_io_map(EOS_GPIO_PA, 0x1000u);
+         eos_spi0_base = ml_io_map(EOS_SPI0_PA, 0x1000u);
+ 
+-        uint32_t m3_before = 0u, m3_after = 0u, din0_after = 0u;
+         if (eos_gpio_base) {
+-                m3_before = eos_mmio_rd(eos_gpio_base, MTK_GPIO_MODE3);
+-                /* Set GPIO 25, 26, 27, 28 (nibbles 1..4 of MODE3) to mode 2 (SPI0) */
++                /* Ensure GPIO 25..28 = mode 2 (SPI0) */
+                 eos_mmio_wr(eos_gpio_base, MTK_GPIO_MODE3 + 8u, 0x000ffff0u);
+                 eos_mmio_wr(eos_gpio_base, MTK_GPIO_MODE3 + 4u, 0x00022220u);
+-                m3_after = eos_mmio_rd(eos_gpio_base, MTK_GPIO_MODE3);
+ 
+                 /* Hardware reset pulse on GPIO 92 (bit 28 of bank 2) */
+                 eos_mmio_wr(eos_gpio_base, MTK_GPIO_DIR2 + 4u, (1u << 28));
+@@ -879,33 +872,35 @@
+                 eos_sleep_ms(10);
+                 eos_mmio_wr(eos_gpio_base, MTK_GPIO_DOUT2 + 4u, (1u << 28));
+                 eos_sleep_ms(50);
+-                din0_after = eos_mmio_rd(eos_gpio_base, MTK_GPIO_DIN0);
+         }
+ 
+-        uint32_t nvt_rx[2] = {0u, 0u};
+-        uint32_t ft_rx[2]  = {0u, 0u};
+-        int nvt_rc = -2, ft_rc = -2;
++        uint32_t n0[2] = {0u, 0u}, n1[2] = {0u, 0u};
++        uint32_t f0[2] = {0u, 0u}, f1[2] = {0u, 0u};
++        int rn0 = -2, rn1 = -2, rf0 = -2, rf1 = -2;
+ 
+         if (eos_spi0_base) {
+-                /* Novatek NT36672C (CS0): set page 0x1F600 -> [0xFF, 0x03, 0xEC, 0x00], then read 0x80 */
+-                uint32_t tx_page = 0x00ec03ffu;
+-                uint32_t rx_tmp = 0u;
++                /* Novatek NT36672C: set page 0x1F600 [0xFF, 0x03, 0xEC], read 0x4E|0x80 = 0xCE */
++                uint32_t tx_page = 0x00ec03ffu, rx_tmp = 0u;
++                uint32_t tx_nvt[2] = { 0x000000ceu, 0x00000000u };
++
+                 (void)eos_spi_xfer_words(0u, &tx_page, &rx_tmp, 1u, 3u);
++                rn0 = eos_spi_xfer_words(0u, tx_nvt, n0, 2u, 8u);
+ 
+-                uint32_t tx_rd[2] = { 0x00000080u, 0x00000000u };
+-                nvt_rc = eos_spi_xfer_words(0u, tx_rd, nvt_rx, 2u, 8u);
++                (void)eos_spi_xfer_words(1u, &tx_page, &rx_tmp, 1u, 3u);
++                rn1 = eos_spi_xfer_words(1u, tx_nvt, n1, 2u, 8u);
+ 
+-                /* FocalTech FT8722 (CS1): read chip ID reg 0xA3 -> [0xA3, 0xC0, 0x01, 0x00, 0x00, 0x00] */
++                /* FocalTech FT8722: read chip ID reg 0xA3 */
+                 uint32_t tx_ft[2] = { 0x0001c0a3u, 0x00000000u };
+-                ft_rc = eos_spi_xfer_words(1u, tx_ft, ft_rx, 2u, 6u);
++                rf0 = eos_spi_xfer_words(0u, tx_ft, f0, 2u, 6u);
++                rf1 = eos_spi_xfer_words(1u, tx_ft, f1, 2u, 6u);
+         }
+ 
+-        printf("EOS TOUCH ID: m3=%#x->%#x din0=%#x nvt=%d/%#x:%#x ft=%d/%#x:%#x\n",
+-            m3_before, m3_after, din0_after, nvt_rc, nvt_rx[0], nvt_rx[1], ft_rc, ft_rx[0], ft_rx[1]);
++        printf("EOS TOUCH ID2: n0=%d:%#x/%#x n1=%d:%#x/%#x f0=%d:%#x/%#x f1=%d:%#x/%#x\n",
++            rn0, n0[0], n0[1], rn1, n1[0], n1[1], rf0, f0[0], f0[1], rf1, f1[0], f1[1]);
+ 
+         if (diag == 1) {
+-                panic("EOS TOUCH ID: m3=%#x->%#x din0=%#x nvt=%d:%#x/%#x ft=%d:%#x/%#x",
+-                    m3_before, m3_after, din0_after, nvt_rc, nvt_rx[0], nvt_rx[1], ft_rc, ft_rx[0], ft_rx[1]);
++                panic("EOS TOUCH ID2: n0=%d:%#x/%#x n1=%d:%#x/%#x f0=%d:%#x f1=%d:%#x",
++                    rn0, n0[0], n0[1], rn1, n1[0], n1[1], rf0, f0[1], rf1, f1[1]);
+         }
+ 
+         for (;;) {
